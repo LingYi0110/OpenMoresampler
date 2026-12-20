@@ -63,9 +63,6 @@ typedef struct lmix_time_mapping {
 lmix_data *lmix_modify_data(
     lmix_data *lmix, struct resampler_args *args, lmix_time_mapping mapping);
 
-void lmix_unwrap_phase_track(
-    FP_TYPE *phase, FP_TYPE *weight, int n, int nbin, int ntran);
-
 /*
  * UTAU wavtool envelope.  Through v5 its layout matches wavtool_args:
  * two path pointers, offset, length, overlap, p1..p5, then v1..v5.

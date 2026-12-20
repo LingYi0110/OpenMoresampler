@@ -12,81 +12,11 @@
 
 #include "../config.h"
 #include "../external/ciglet/ciglet.h"
-#include "../external/libgvps/gvps.h"
 #include "../external/libllsm/envelope.h"
 #include "../external/mrq/mrq.h"
 #include "../logging.h"
 #include "../nebula/nebula.h"
 #include "../utils.h"
-
-// Viterbi neighborhood from context[1]
-static int lmix_unwrap_fntran(void *context, int t)
-{
-    (void)t;
-    return ((int *)context)[1];
-}
-
-// Gaussian transition weight exp(-(ds/n)^2 * 40)
-static FP_TYPE lmix_unwrap_ftran(void *context, int ds, int t)
-{
-    (void)t;
-    FP_TYPE x = (FP_TYPE)ds / (FP_TYPE)((int *)context)[0];
-    return exp_2(x * -x * 40.0f);
-}
-
-// circular Viterbi unwrap of a voiced-run phase track
-void lmix_unwrap_phase_track(
-    FP_TYPE *phase, FP_TYPE *weight, int n, int nbin, int ntran)
-{
-    int nstate = 2 * nbin;
-    gvps_obsrv *obs = gvps_obsrv_create_full(n, nstate);
-    for (int t = 0; t < n; ++t) {
-        int center = (int)((double)nbin * ((double)phase[t] / M_PI + 1.0));
-        int span = sign_change_span(weight, n, t);
-        for (int j = 0; j < nstate; ++j) {
-            if (weight[t] <= 0.0f || span <= 9) {
-                obs->slice[t]->pair[j].p =
-                    0.5f / (FP_TYPE)nbin;
-            } else {
-                int dist = abs(center - j);
-                if (nbin < dist)
-                    dist = nstate - dist;
-                obs->slice[t]->pair[j].p =
-                    1.0f - (FP_TYPE)dist / (FP_TYPE)nbin;
-                if (t == 0 || t == n - 1)
-                    obs->slice[t]->pair[j].p =
-                        dist != 0 ? 0.0f : 1000.0f;
-            }
-        }
-    }
-
-    int ctx[2];
-    ctx[0] = nbin;
-    ctx[1] = ntran;
-    int *dst = (int *)calloc((size_t)n, sizeof(int));
-    gvps_full_circular(
-        dst, ctx, obs, lmix_unwrap_ftran, lmix_unwrap_fntran);
-    for (int k = 0; k < n; ++k) {
-        if (!(weight[k] > 0.0f &&
-              sign_change_span(weight, n, k) > 9))
-            continue;
-        FP_TYPE target = ((FP_TYPE)dst[k] / (FP_TYPE)nbin - 1.0f) *
-            (FP_TYPE)M_PI;
-        FP_TYPE p = phase[k];
-        if (target > p) {
-            int n2 = (int)((target - p) * 0.5 / M_PI + 1.0);
-            p += (FP_TYPE)M_PI * ((FP_TYPE)n2 + (FP_TYPE)n2);
-        }
-        FP_TYPE rem = (FP_TYPE)fmod((double)(p - target) + M_PI, 2.0 * M_PI);
-        rem -= (FP_TYPE)M_PI;
-        if ((FP_TYPE)M_PI / (FP_TYPE)nbin +
-                (FP_TYPE)M_PI / (FP_TYPE)nbin > fabsf(rem))
-            target = phase[k];
-        phase[k] = target;
-    }
-    gvps_obsrv_free(obs);
-    free(dst);
-}
 
 // mark harmonic/noise collisions and replace flagged amplitudes from a delayed moving average
 static void lmix_noise_distortion_reduce_stage(llsm_layer0 *layer0)
@@ -298,6 +228,7 @@ lmix_data *lmix_from_wave(
     llsm_parameters param = llsm_init(4);
     param.a_nnos = 96;
     param.a_tfft = 0.04f;
+    param.a_f0refine = 0;
     param.a_nosbandf[0] = g_analysis_llsm_mbn_band0;
     param.a_nosbandf[1] = g_analysis_llsm_mbn_band1;
     param.a_nosbandf[2] = g_analysis_llsm_mbn_band2;
@@ -306,6 +237,8 @@ lmix_data *lmix_from_wave(
     param.a_nhar = g_analysis_llsm_max_num_harmonics;
     param.a_nosf = g_analysis_llsm_max_noise_frequency;
     param.a_nhare = g_analysis_llsm_energy_envelope_num_harmonics;
+    if (g_analysis_suppress_subharmonics)
+        param.a_suppress_subharmonics = 1;
 
     log_file_printf("lmix_from_wave: lv0 LLSM analysis...\n");
     llsm_layer0 *layer0 =

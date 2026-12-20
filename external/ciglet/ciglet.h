@@ -1010,7 +1010,7 @@ static inline FP_TYPE* moving_rms(FP_TYPE* x, int nx, int order) {
     xsqr[i] = x[i] * x[i];
   FP_TYPE* y = moving_avg(xsqr, nx, order);
   for(int i = 0; i < nx; i ++)
-    y[i] = y[i] <= 0 ? 0 : sqrt(y[i]);
+    y[i] = sqrt(y[i]);
   free(xsqr);
   return y;
 }
@@ -1275,10 +1275,10 @@ static inline FP_TYPE** be2ccgm(FP_TYPE** E, int nfrm, int nbe, int ncc, int wit
 
 // estimate speech spectral envelope on a spectrum S of size nfft / 2 + 1
 // f0: ratio of fundamental frequency to sampling rate
-FP_TYPE* cig_spec2env(FP_TYPE* S, int nfft, FP_TYPE f0, int nhar, FP_TYPE* Cout);
+FP_TYPE* cig_spec2env(FP_TYPE* S, int nfft, FP_TYPE f0, FP_TYPE* Cout);
 
 static inline FP_TYPE* spec2env(FP_TYPE* S, int nfft, FP_TYPE f0, FP_TYPE* Cout) {
-  return cig_spec2env(S, nfft, f0, floor(nfft / 2 / f0), Cout);
+  return cig_spec2env(S, nfft, f0, Cout);
 }
 
 typedef struct {

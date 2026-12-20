@@ -18,6 +18,7 @@
 */
 
 #include "llsm.h"
+#include "../libgvps/gvps.h"
 #include <stdlib.h>
 #include <string.h>
 #include "envelope.h"
@@ -212,28 +213,14 @@ static FP_TYPE* calculate_harmonic_spectrum(FP_TYPE* ampl, int nhar, FP_TYPE f0,
   return X;
 }
 
-static FP_TYPE range_compress(FP_TYPE x) {
-  if(x > -10) return x;
-  return (x + 10.0) / 2 - 10.0;
-}
-
-static FP_TYPE range_decompress(FP_TYPE x) {
-  if(x > -10) return x;
-  return (x + 10.0) * 2 - 10.0;
-}
-
 FP_TYPE* llsm_harmonic_cheaptrick(FP_TYPE* ampl, int nhar, FP_TYPE f0, int nfft, FP_TYPE fs) {
-  FP_TYPE* compampl = calloc(nhar, sizeof(FP_TYPE));
-  FP_TYPE peak = log(maxfp(ampl, nhar)) + 1;
-  for(int i = 0; i < nhar; i ++)
-    compampl[i] = exp(range_compress(log(ampl[i]) - peak));
+  FP_TYPE* X = calculate_harmonic_spectrum(ampl, nhar, f0, nfft, fs);
+  FP_TYPE peak = maxfp(X, nfft / 2 + 1);
+  for(int j = 0; j < nfft / 2 + 1; j ++)
+    X[j] = max(X[j], peak * 1e-10);
 
-  FP_TYPE* X = calculate_harmonic_spectrum(compampl, nhar, f0, nfft, fs);
-  FP_TYPE* full_spectrum = cig_spec2env(X, nfft, f0 / fs, nhar, NULL);
+  FP_TYPE* full_spectrum = cig_spec2env(X, nfft, f0 / fs, NULL);
   free(X);
-  for(int i = 0; i < nfft / 2 + 1; i ++)
-    full_spectrum[i] = range_decompress(full_spectrum[i]) + peak;
-  free(compampl);
   return full_spectrum;
 }
 
@@ -261,6 +248,113 @@ FP_TYPE* llsm_harmonic_minphase(FP_TYPE* ampl, int nhar) {
   free(hA);
   free(hP);
   return minP;
+}
+
+static int phase_boundary_distance(FP_TYPE *x, int n, int i)
+{
+    int fwd = 10;
+    for (int j = i; j < min(n - 1, i + 10); ++j) {
+        if ((x[j] > 0.0f && x[j + 1] <= 0.0f) ||
+            (x[j] <= 0.0f && x[j + 1] > 0.0f)) {
+            fwd = j - i;
+            break;
+        }
+    }
+
+    int bwd = 10;
+    for (int j = i; j > max(i - 10, 1); --j) {
+        if ((x[j] > 0.0f && x[j - 1] <= 0.0f) ||
+            (x[j] <= 0.0f && x[j - 1] > 0.0f)) {
+            bwd = i - j;
+            break;
+        }
+    }
+    return fwd <= bwd ? fwd : bwd;
+}
+
+typedef struct {
+    int nbin;
+    int ntran;
+} phase_unwrap_context;
+
+static int lmix_unwrap_fntran(void *context, int t)
+{
+    (void)t;
+    return ((const phase_unwrap_context *)context)->ntran;
+}
+
+// Gaussian transition weight exp(-(ds/n)^2 * 40)
+static FP_TYPE lmix_unwrap_ftran(void *context, int ds, int t)
+{
+    (void)t;
+    FP_TYPE x = (FP_TYPE)ds / (FP_TYPE)((const phase_unwrap_context *)context)->nbin;
+    return exp(x * -x * 40.0f);
+}
+
+// circular Viterbi unwrap of a voiced-run phase track
+void lmix_unwrap_phase_track(
+    FP_TYPE *phase, FP_TYPE *weight, int n, int nbin, int ntran)
+{
+    int nstate = 2 * nbin;
+    gvps_obsrv *obs = gvps_obsrv_create_full(n, nstate);
+    for (int t = 0; t < n; ++t) {
+        int center = (int)((phase[t] / M_PI + 1.0) * nbin);
+        int span = phase_boundary_distance(weight, n, t);
+        for (int j = 0; j < nstate; ++j) {
+            if (weight[t] <= 0.0f || span <= 9) {
+                obs->slice[t]->pair[j].p =
+                    0.5 / nbin;
+            } else {
+                int dist = fabs(center - j);
+                if (nbin < dist)
+                    dist = nstate - dist;
+                FP_TYPE score = 1.0 - (FP_TYPE)dist / (FP_TYPE)nbin;
+                obs->slice[t]->pair[j].p = score;
+                if (t == 0 || t == n - 1)
+                    obs->slice[t]->pair[j].p =
+                        dist == 0 ? 1000.0f : 0.0f;
+            }
+        }
+    }
+
+    phase_unwrap_context ctx = {nbin, ntran};
+    int *dst = (int *)calloc((size_t)n, sizeof(int));
+    gvps_full_circular_static(
+        dst, &ctx, obs, lmix_unwrap_ftran, lmix_unwrap_fntran);
+    for (int k = 0; k < n; ++k) {
+        if (!(weight[k] > 0.0f &&
+              phase_boundary_distance(weight, n, k) > 9))
+            continue;
+        FP_TYPE target = ((FP_TYPE)dst[k] / (FP_TYPE)nbin - 1.0) * M_PI;
+        FP_TYPE p = phase[k];
+        if (target > p) {
+            int n2 = (int)((target - p) * 0.5 / M_PI + 1.0);
+            p += 2.0 * n2 * M_PI;
+        }
+        FP_TYPE rem = fmod(p - target + M_PI, 2.0 * M_PI) - M_PI;
+        if (fabs(rem) < M_PI / nbin * 2.0)
+            target = phase[k];
+        phase[k] = target;
+    }
+    gvps_obsrv_free(obs);
+    free(dst);
+}
+
+// Interpolate the log-amplitude error back onto the uniform frequency grid.
+static void correct_harmonic_envelope(FP_TYPE* envelope, FP_TYPE* ampl, int nhar,
+    FP_TYPE f0, FP_TYPE* faxis, int ns) {
+  FP_TYPE* freq = calloc(nhar + 1, sizeof(FP_TYPE));
+  for(int i = 0; i < nhar + 1; i ++) freq[i] = i * f0;
+  FP_TYPE* error = interp1(faxis, envelope, ns, freq, nhar + 1);
+  for(int i = 1; i < nhar + 1; i ++)
+    error[i] = log_2(ampl[i - 1]) - error[i];
+  error[0] = 0;
+  FP_TYPE* correction = interp1(freq, error, nhar + 1, faxis, ns);
+  for(int i = 0; i < ns && faxis[i] < nhar * f0; i ++)
+    envelope[i] += correction[i];
+  free(correction);
+  free(freq);
+  free(error);
 }
 
 llsm_layer1* llsm_layer1_from_layer0(llsm_parameters param, llsm_layer0* mlv0, int nfft, int fs) {
@@ -302,6 +396,8 @@ llsm_layer1* llsm_layer1_from_layer0(llsm_parameters param, llsm_layer0* mlv0, i
 
       // magnitude response without lip contribution
       resp_magn = llsm_harmonic_cheaptrick(har_ampl, nhar, f0, nfft, fs);
+      if(param.a_correct_envelope)
+        correct_harmonic_envelope(resp_magn, har_ampl, nhar, f0, faxis, ns);
       
       free(lip_har_magn);
       free(har_ampl);
@@ -366,7 +462,7 @@ llsm_layer1* llsm_layer1_from_layer0(llsm_parameters param, llsm_layer0* mlv0, i
     for(int j = 0; j < ns; j ++) mlv1 -> vt_resp_magn[i][j] = resp_magn[j];
     for(int j = 1; j < nhar; j ++) {
       mlv1 -> vs_har_ampl[i][j] = exp(vs_har_magn[j + 1]);
-      mlv1 -> vs_har_phse[i][j] = har_phse[j];
+      mlv1 -> vs_har_phse[i][j] = har_phse[j] - (j + 1.0) * har_phse[0];
     }
     mlv1 -> vs_har_ampl[i][0] = exp(vs_har_magn[1]);
     mlv1 -> vs_har_phse[i][0] = har_phse[0];

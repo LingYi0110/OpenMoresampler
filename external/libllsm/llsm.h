@@ -132,10 +132,10 @@ typedef struct {
   int a_nhar;           // number of harmonics
   int a_nhare;          // number of harmonics for noise energy
   int a_nnos;           // size of noise spectrum
-  int a_f0refine;       // turn on/off f0 refinement
+  int a_downsample_envelope;  // decimate subband envelopes before harmonic analysis
   int a_suppress_subharmonics; // analysis-suppress-subharmonics, default 0 (moresampler only)
-  int a_unused1;               // default 1 (moresampler only)
-  int a_unused2;               // default 1, but force to be set 0 in lmix_from_wave (moresampler only)
+  int a_f0refine;       // turn on/off f0 refinement
+  int a_correct_envelope; // fit the log envelope to observed harmonics
 
   FP_TYPE a_wsize;      // window size relative to period length
   FP_TYPE a_noswarp;    // warpping factor for noise spectrum
@@ -217,7 +217,11 @@ FP_TYPE* llsm_harmonic_minphase(FP_TYPE* ampl, int nhar);
 */
 llsm_layer1* llsm_layer1_from_layer0(llsm_parameters param, llsm_layer0* model, int nfft, int fs);
 void llsm_delete_layer1(llsm_layer1* dst);
+void lmix_unwrap_phase_track(
+    FP_TYPE *phase, FP_TYPE *weight, int n, int nbin, int ntran);
 
+#ifndef MORESAMPLER_ARCH
 void llsm_layer0_phaseshift(llsm_layer0* dst, FP_TYPE* phaseshift);
+#endif
 
 #endif

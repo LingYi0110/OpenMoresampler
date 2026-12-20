@@ -20,7 +20,6 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-# Match original default build type when user did not pass one.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -99,6 +98,14 @@ set(CMAKE_C_FLAGS_MINSIZEREL "-Os"
 find_package(OpenMP REQUIRED)
 
 # ---- source files ----------------------------------------------------------
+set(LLSM_SOURCES
+    external/libllsm/llsm-layer0.c
+    external/libllsm/llsm-layer1.c
+    external/libllsm/envelope.c
+    external/libllsm/math-funcs.c
+)
+set_property(SOURCE ${LLSM_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -Og)
+
 set(MORESAMPLER_SOURCES
     main.c
     logging.c
@@ -138,10 +145,7 @@ set(MORESAMPLER_SOURCES
     external/libgvps/gvps_sampled.c
     external/libgvps/gvps_variable.c
     # external: libllsm
-    external/libllsm/llsm-layer0.c
-    external/libllsm/llsm-layer1.c
-    external/libllsm/envelope.c
-    external/libllsm/math-funcs.c
+    ${LLSM_SOURCES}
     # external: mrq
     external/mrq/mrq.c
     # nebula (model, IF/SNR features, F0 estimation/refinement)
@@ -206,6 +210,10 @@ set(LUA_CORE_SOURCES
     external/lua/lutf8lib.c
     external/lua/lvm.c
     external/lua/lzio.c
+)
+# Optimize the Lua core for size in release builds.
+set_property(SOURCE ${LUA_CORE_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+    "$<$<CONFIG:Release,RelWithDebInfo>:-Os>"
 )
 list(APPEND MORESAMPLER_SOURCES ${LUA_CORE_SOURCES})
 

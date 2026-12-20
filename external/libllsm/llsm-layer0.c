@@ -43,10 +43,10 @@ llsm_parameters llsm_init(int nnosband) {
   ret.a_nhare = 4;
   ret.a_nnos = 54;
   ret.a_nosf = -1.0;
-  ret.a_f0refine = 1;
+  ret.a_downsample_envelope = 1;
   ret.a_suppress_subharmonics = 0;
-  ret.a_unused1 = 1;
-  ret.a_unused2 = 1;
+  ret.a_f0refine = 1;
+  ret.a_correct_envelope = 1;
   ret.a_wsize = 2.2;
   ret.a_tfft = 0.04;
   ret.a_mvf = 8000.0;
@@ -89,8 +89,6 @@ void spectrogram_analyze(FP_TYPE* x, int nx, int* t, int nfrm, int* winsize, int
       w = hamming(winlen);
     else if(! strcmp(wintype, "hanning"))
       w = hanning(winlen);
-    else if(! strcmp(wintype, "mltsine"))
-      w = mltsine(winlen);
     else if(! strcmp(wintype, "blackman"))
       w = blackman(winlen);
     FP_TYPE norm_factor = 2.0 / sumfp(w, winlen);
@@ -216,6 +214,55 @@ static FP_TYPE* refine_f0(llsm_parameters param, int nfft, int fs, FP_TYPE* f0, 
   return rf0;
 }
 
+static FP_TYPE left_valley(FP_TYPE* x, int i) {
+  FP_TYPE v = x[i];
+  int limit = max(0, i - 100);
+  while(i > limit && x[i - 1] <= x[i])
+    v = x[--i];
+  return v;
+}
+
+static FP_TYPE right_valley(FP_TYPE* x, int i, int n) {
+  FP_TYPE v = x[i];
+  int limit = min(n, i + 100);
+  while(i < limit - 1 && x[i + 1] <= x[i])
+    v = x[++i];
+  return v;
+}
+
+static int nearest_peak_index(FP_TYPE* peaks, int count, FP_TYPE target) {
+  FP_TYPE distance = fabs(peaks[0] - target);
+  int best = 0;
+  for(int i = 0; i < count; i ++) {
+    if(fabs(peaks[i] - target) < distance) {
+      distance = fabs(peaks[i] - target);
+      best = i;
+    }
+  }
+  return best;
+}
+
+static int extract_prominent_peaks(FP_TYPE* peaks, FP_TYPE* x, int n,
+    int lower, int upper, FP_TYPE threshold, int capacity) {
+  int count = 0;
+  for(int i = lower; i <= upper; i ++) {
+    if(x[i] >= x[i - 1] && x[i] > x[i + 1]) {
+      FP_TYPE left = x[i] - left_valley(x, i);
+      FP_TYPE right = x[i] - right_valley(x, i, n);
+      if(fmin(left, right) > threshold) {
+        if(count == capacity) {
+          count ++;
+          break;
+        }
+        peaks[count ++] = i;
+      }
+    }
+  }
+  if(count > capacity)
+    return extract_prominent_peaks(peaks, x, n, lower, upper, threshold * 1.02, capacity);
+  return count;
+}
+
 // estimate harmonic parameters by peak-picking
 static int harmonic_peak_picking(llsm_parameters param, FP_TYPE* spectrum, FP_TYPE* phasetrum,
   int nfft, int fs, int nhar, FP_TYPE f0, FP_TYPE* freq, FP_TYPE* ampl, FP_TYPE* phse) {
@@ -229,9 +276,15 @@ static int harmonic_peak_picking(llsm_parameters param, FP_TYPE* spectrum, FP_TY
     int l_idx = round(f0 * (i - hardev) / fs * nfft);
     int u_idx = round(f0 * (i + hardev) / fs * nfft);
     l_idx = l_idx < 1 ? 1 : l_idx;
-    u_idx = u_idx > nfft / 2 - 1 ? nfft / 2 - 1 : u_idx;
+    u_idx = u_idx > nfft / 2 ? nfft / 2 : u_idx;
 
-    int peak_bin = cig_find_peak(spectrum, l_idx, u_idx, 1);
+    FP_TYPE peaks[20];
+    int count = extract_prominent_peaks(peaks, spectrum, nfft / 2 + 1, l_idx, u_idx, 0, 20);
+    int peak_bin;
+    if(count > 0)
+      peak_bin = peaks[nearest_peak_index(peaks, count, f0 * i / fs * nfft)];
+    else
+      peak_bin = cig_find_peak(spectrum, l_idx, u_idx, 1);
     
     FP_TYPE peak_freq, peak_ampl;
     peak_ampl = qifft(spectrum, peak_bin, & peak_freq);
@@ -267,28 +320,21 @@ static int* gen_ps_instants(FP_TYPE* f0, int nhop, int nf0, int nx, int fs, int*
 static FP_TYPE* filter_noise(llsm_parameters param, llsm_conf conf, FP_TYPE* x, int nx,
   FP_TYPE** warpped_spectrogram) {
   int nhop = conf.nhop;
-  int nwin = 2 * nhop;
-  if(nwin < 512)
-    nwin = 512;
+  int nwin = max(512, 2 * nhop);
+  int ny = conf.nfrm * nhop + 4 * nwin;
   int ns = nwin / 2 + 1;
-  int step = nwin / 4;
-  if(nhop <= step)
-    step = nhop;
-
+  int step = min(nhop, nwin / 4);
   int nfrm = conf.nfrm;
-  int frm0 = (param.s_n0 - nwin) / step;
-  if(frm0 < 0)
-    frm0 = 0;
-  int frm1 = nhop / step * nfrm;
-  if(param.s_n1 != 0) {
-    int hi = (param.s_n1 + nwin) / step;
-    if(frm1 <= hi)
-      hi = frm1;
-    frm1 = hi;
-  }
+  int nsteps = nhop / step * nfrm;
+  int frm0 = max(0, (param.s_n0 - nwin) / step);
+  int frm1 = param.s_n1 == 0 ? nsteps : min(nsteps, (param.s_n1 + nwin) / step);
 
-  FP_TYPE* y = calloc(nfrm * nhop + 4 * nwin, sizeof(FP_TYPE));
+  FP_TYPE* y = calloc(ny, sizeof(FP_TYPE));
   FP_TYPE* w = hanning(nwin);
+  FP_TYPE* realbuff = calloc(nwin, sizeof(FP_TYPE));
+  FP_TYPE* imagbuff = calloc(nwin, sizeof(FP_TYPE));
+  FP_TYPE* yfrm = calloc(nwin, sizeof(FP_TYPE));
+  FP_TYPE fftbuff[65536];
   FP_TYPE hop_norm = 0;
   for(int i = 0; i < nwin; i += step)
     hop_norm += w[i];
@@ -296,30 +342,20 @@ static FP_TYPE* filter_noise(llsm_parameters param, llsm_conf conf, FP_TYPE* x, 
     w[i] = sqrt(w[i]);
   FP_TYPE weight_factor = 0.5 * sumfp(w, nwin);
 
-  FP_TYPE* realbuff = calloc(nwin, sizeof(FP_TYPE));
-  FP_TYPE* imagbuff = calloc(nwin, sizeof(FP_TYPE));
-  FP_TYPE* yfrm = calloc(nwin, sizeof(FP_TYPE));
-  FP_TYPE* fftbuff = calloc(nwin * 2, sizeof(FP_TYPE));
   FP_TYPE* freqwarp = llsm_warp_freq(0, conf.nosf, conf.nnos, conf.noswarp);
 
   for(int i = frm0; i < frm1; i ++) {
     int t = step * i;
-    FP_TYPE* xwin = malloc(nwin * sizeof(FP_TYPE));
-
-    for(int j = 0; j < nwin; j ++) {
-      int isrc = t + j - nwin / 2;
-      FP_TYPE v = (isrc >= 0 && isrc < nx) ? x[isrc] : 0;
-      xwin[j] = v * w[j];
-    }
+    FP_TYPE* xwin = fetch_frame(x, nx, t, nwin);
+    for(int j = 0; j < nwin; j ++) xwin[j] *= w[j];
     fft(xwin, NULL, realbuff, imagbuff, nwin, fftbuff);
 
     FP_TYPE* xA = abscplx(realbuff, imagbuff, ns);
     for(int j = 0; j < ns; j ++)
       xA[j] = xA[j] / weight_factor;
     FP_TYPE* xE = llsm_geometric_envelope(xA, nwin, param.s_fs, freqwarp, conf.nnos);
-    int gidx = step * i / nhop;
     for(int j = 0; j < conf.nnos; j ++)
-      xE[j] = warpped_spectrogram[gidx][j] - log(xE[j] + M_EPS);
+      xE[j] = warpped_spectrogram[step * i / nhop][j] - log(xE[j] + M_EPS);
     FP_TYPE* spec = llsm_spectrum_from_envelope(freqwarp, xE, conf.nnos, nwin, param.s_fs);
 
     for(int j = 0; j < ns; j ++) {
@@ -336,7 +372,7 @@ static FP_TYPE* filter_noise(llsm_parameters param, llsm_conf conf, FP_TYPE* x, 
     for(int j = 0; j < nwin; j ++) {
       int idx = t + j - nwin / 2;
       if(idx >= 0)
-        y[idx] += w[j] * yfrm[j] / hop_norm;
+        y[idx] += yfrm[j] * w[j] / hop_norm;
     }
     free(spec);
     free(xwin);
@@ -346,7 +382,6 @@ static FP_TYPE* filter_noise(llsm_parameters param, llsm_conf conf, FP_TYPE* x, 
   free(yfrm);
   free(realbuff);
   free(imagbuff);
-  free(fftbuff);
   free(freqwarp);
   return y;
 }
@@ -383,9 +418,8 @@ static FP_TYPE* stretch_static_noise(FP_TYPE* x, int nx, int ny, int novl) {
   int top = nx;
   while(1) {
     for(int i = 0; i < novl; i ++) {
-      FP_TYPE r = (FP_TYPE)i / novl;
-      y[top - novl + i] *= 1.0 - r;
-      y[top - novl + i] += x[i] * r;
+      y[top - novl + i] *= 1.0 - (FP_TYPE)i / novl;
+      y[top - novl + i] += x[i] * i / novl;
     }
     for(int i = 0; i < nx - novl; i ++) {
       if(top + i >= ny) return y;
@@ -411,6 +445,7 @@ llsm_frame* llsm_create_frame(int nhar, int nhare, int nnos, int nchannel) {
   ret -> noise -> spec = calloc(nnos, sizeof(FP_TYPE));
   ret -> noise -> nchannel = nchannel;
   ret -> noise -> nnos = nnos;
+  ret -> wave = NULL;
   
   for(int i = 0; i < nchannel; i ++) {
     ret -> noise -> eenv[i] = malloc(sizeof(llsm_sinframe));
@@ -420,21 +455,6 @@ llsm_frame* llsm_create_frame(int nhar, int nhare, int nnos, int nchannel) {
     ieenv -> nhar = nhare;
   }
 
-  ret -> wave = NULL;
-  ret -> f0 = 0;
-  return ret;
-}
-
-llsm_layer0* llsm_create_empty_layer0(llsm_conf conf) {
-  llsm_layer0* ret = calloc(1, sizeof(llsm_layer0));
-  ret -> conf = conf;
-  ret -> conf.nosbandf = calloc(conf.nnosband - 1, sizeof(FP_TYPE));
-  for(int i = 0; i < conf.nnosband - 1; i ++)
-    ret -> conf.nosbandf[i] = conf.nosbandf[i];
-  if(conf.nfrm > 0)
-    ret -> frames = calloc(conf.nfrm, sizeof(llsm_frame*));
-  else
-    ret -> frames = NULL;
   return ret;
 }
 
@@ -449,26 +469,17 @@ llsm_wave* llsm_create_wave(FP_TYPE* samples, int nsample, int fs) {
   return ret;
 }
 
-void llsm_copy_wave(llsm_wave* dst, llsm_wave* src) {
-  if(dst -> nsample < src -> nsample)
-    dst -> samples = realloc(dst -> samples, src -> nsample * sizeof(FP_TYPE));
-  for(int i = 0; i < src -> nsample; i ++)
-    dst -> samples[i] = src -> samples[i];
-  dst -> nsample = src -> nsample;
-  dst -> fs = src -> fs;
-  dst -> t0 = src -> t0;
-}
-
-void llsm_copy_frame(llsm_frame* dst, llsm_frame* src) {
-  llsm_copy_sinframe(dst -> sinu, src -> sinu);
-  llsm_copy_nosframe(dst -> noise, src -> noise);
-  if(src -> wave != NULL) {
-    if(dst -> wave == NULL)
-      dst -> wave = llsm_create_wave(src -> wave -> samples,
-        src -> wave -> nsample, src -> wave -> fs);
-    llsm_copy_wave(dst -> wave, src -> wave);
-  }
-  dst -> f0 = src -> f0;
+llsm_layer0* llsm_create_empty_layer0(llsm_conf conf) {
+  llsm_layer0* ret = calloc(1, sizeof(llsm_layer0));
+  ret -> conf = conf;
+  ret -> conf.nosbandf = calloc(conf.nnosband - 1, sizeof(FP_TYPE));
+  for(int i = 0; i < conf.nnosband - 1; i ++)
+    ret -> conf.nosbandf[i] = conf.nosbandf[i];
+  if(conf.nfrm > 0)
+    ret -> frames = calloc(conf.nfrm, sizeof(llsm_frame*));
+  else
+    ret -> frames = NULL;
+  return ret;
 }
 
 void llsm_copy_sinframe(llsm_sinframe* dst, llsm_sinframe* src) {
@@ -509,6 +520,28 @@ void llsm_copy_nosframe(llsm_nosframe* dst, llsm_nosframe* src) {
     dst -> emin[i] = src -> emin[i];
     llsm_copy_sinframe(dst -> eenv[i], src -> eenv[i]);
   }
+}
+
+void llsm_copy_wave(llsm_wave* dst, llsm_wave* src) {
+  if(dst -> nsample < src -> nsample)
+    dst -> samples = realloc(dst -> samples, src -> nsample * sizeof(FP_TYPE));
+  for(int i = 0; i < src -> nsample; i ++)
+    dst -> samples[i] = src -> samples[i];
+  dst -> nsample = src -> nsample;
+  dst -> fs = src -> fs;
+  dst -> t0 = src -> t0;
+}
+
+void llsm_copy_frame(llsm_frame* dst, llsm_frame* src) {
+  llsm_copy_sinframe(dst -> sinu, src -> sinu);
+  llsm_copy_nosframe(dst -> noise, src -> noise);
+  if(src -> wave != NULL) {
+    if(dst -> wave == NULL)
+      dst -> wave = llsm_create_wave(src -> wave -> samples,
+        src -> wave -> nsample, src -> wave -> fs);
+    llsm_copy_wave(dst -> wave, src -> wave);
+  }
+  dst -> f0 = src -> f0;
 }
 
 void llsm_delete_frame(llsm_frame* dst) {
@@ -559,15 +592,19 @@ void llsm_delete_output(llsm_output* dst) {
   free(dst);
 }
 
-// Viterbi neighborhood from context[1].
+typedef struct {
+  int nstate;
+  int ntran;
+} phase_sync_context;
+
 static int llsm_viterbi_ntran(void* context, int t) {
   (void)t;
-  return ((int*)context)[1];
+  return ((const phase_sync_context*)context)->ntran;
 }
 
 static FP_TYPE llsm_gaussian_window_sample(void* context, int ds, int t) {
   (void)t;
-  FP_TYPE x = (FP_TYPE)ds / (FP_TYPE)((int*)context)[0];
+  FP_TYPE x = (FP_TYPE)ds / (FP_TYPE)((const phase_sync_context*)context)->nstate;
   return (FP_TYPE)exp((double)(x * -x * 100.0f));
 }
 
@@ -576,9 +613,7 @@ static FP_TYPE llsm_phase_incoherence(FP_TYPE* phse, int nhar, FP_TYPE cand) {
   FP_TYPE sum = 0.0f;
   for(int k = 1; k < nhar; k ++) {
     FP_TYPE d = phse[k] - phse[k - 1] - phse[0] + cand;
-    FP_TYPE n = (FP_TYPE)round((double)d / (2.0 * M_PI));
-    d = d - (n + n) * (FP_TYPE)M_PI;
-    sum += (FP_TYPE)fabs((double)d);
+    sum += fabs(wrap(d));
   }
   return sum / (FP_TYPE)(nhar - 1);
 }
@@ -589,51 +624,45 @@ static FP_TYPE* llsm_smooth_phase_offset(FP_TYPE** phse_har, llsm_layer0* model)
   int nstate = 32;
   FP_TYPE* axis = calloc(nstate, sizeof(FP_TYPE));
   for(int i = 0; i < nstate; i ++)
-    axis[i] = (FP_TYPE)i * 0.03125f * (FP_TYPE)M_PI
-            + (FP_TYPE)i * 0.03125f * (FP_TYPE)M_PI
-            - (FP_TYPE)M_PI;
+    axis[i] = (FP_TYPE)i / nstate * M_PI * 2.0 - M_PI;
 
   gvps_obsrv* obs = gvps_obsrv_create_full(nfrm, nstate);
   for(int i = 0; i < nfrm; i ++) {
-    int nhar = model -> frames[i] -> sinu -> nhar;
     for(int k = 0; k < nstate; k ++) {
+      int nhar = model -> frames[i] -> sinu -> nhar;
       if(nhar > 3) {
-        int n = nhar > 10 ? 10 : nhar;
-        FP_TYPE e = -llsm_phase_incoherence(phse_har[i], n, axis[k]);
-        obs -> slice[i] -> pair[k].p = (FP_TYPE)exp((double)e);
+        obs -> slice[i] -> pair[k].p = exp(-llsm_phase_incoherence(phse_har[i], min(nhar, 10), axis[k]));
       } else {
         obs -> slice[i] -> pair[k].p = 1.0f;
       }
     }
   }
 
-  int ctx[2] = {nstate, 4};
+  phase_sync_context ctx = {nstate, 4};
   int* dst = calloc(nfrm, sizeof(int));
-  gvps_full_circular(dst, ctx, obs, llsm_gaussian_window_sample, llsm_viterbi_ntran);
+  gvps_full_circular_static(dst, &ctx, obs, llsm_gaussian_window_sample, llsm_viterbi_ntran);
 
   FP_TYPE* out = calloc(nfrm, sizeof(FP_TYPE));
-  FP_TYPE* sbuf = calloc(nfrm, sizeof(FP_TYPE));
   FP_TYPE* cbuf = calloc(nfrm, sizeof(FP_TYPE));
+  FP_TYPE* sbuf = calloc(nfrm, sizeof(FP_TYPE));
   for(int i = 0; i < nfrm; i ++) {
-    FP_TYPE voiced = model -> frames[i] -> f0 > 0.0f ? 1.0f : 0.0f;
     out[i] = axis[dst[i]];
-    sbuf[i] = (FP_TYPE)sin((double)out[i]) * voiced;
-    cbuf[i] = (FP_TYPE)cos((double)out[i]) * voiced;
+    cbuf[i] = cos(out[i]) * (model -> frames[i] -> f0 > 0);
+    sbuf[i] = sin(out[i]) * (model -> frames[i] -> f0 > 0);
   }
-  FP_TYPE* savg = cig_moving_avg(sbuf, nfrm, 5.0f);
-  FP_TYPE* cavg = cig_moving_avg(cbuf, nfrm, 5.0f);
-  for(int i = 0; i < nfrm; i ++) {
-    if(model -> frames[i] -> f0 > 0.0f)
-      out[i] = (FP_TYPE)atan2((double)cavg[i], (double)savg[i]); // atan2(cos, sin)
-  }
+  FP_TYPE* cavg = moving_avg(cbuf, nfrm, 5);
+  FP_TYPE* savg = moving_avg(sbuf, nfrm, 5);
+  for(int i = 0; i < nfrm; i ++)
+    if(model -> frames[i] -> f0 > 0)
+      out[i] = atan2(savg[i], cavg[i]);
 
   gvps_obsrv_free(obs);
   free(axis);
   free(dst);
-  free(sbuf);
   free(cbuf);
-  free(savg);
+  free(sbuf);
   free(cavg);
+  free(savg);
   return out;
 }
 
@@ -642,7 +671,7 @@ static int* llsm_phase_to_instants(
     FP_TYPE* ph0, FP_TYPE* ph_off, llsm_layer0* model, FP_TYPE fs, int* ninst) {
   int nfrm = model -> conf.nfrm;
   int nhop = model -> conf.nhop;
-  int* inst = calloc((size_t)nhop * (size_t)nfrm, sizeof(int));
+  int* inst = calloc(nfrm * nhop, sizeof(int));
   FP_TYPE cursor = 0.0f;
 
   *ninst = 0;
@@ -653,19 +682,15 @@ static int* llsm_phase_to_instants(
       continue;
     }
     FP_TYPE t0 = fs / f0;
-    FP_TYPE ph = ph0[i];
-    ph = ph - (FP_TYPE)(2.0 * M_PI) * (FP_TYPE)round((double)ph / (2.0 * M_PI));
-    FP_TYPE epoch = (FP_TYPE)(nhop * i)
-          - ph * 0.5f / (FP_TYPE)M_PI * t0
-          + 0.5f * ph_off[i] / (FP_TYPE)M_PI * t0;
-    FP_TYPE delta = epoch - cursor;
-    int n = (int)round((double)delta / (double)t0);
+    FP_TYPE epoch = nhop * i - wrap(ph0[i]) / 2.0 / M_PI * t0
+                  + ph_off[i] / 2.0 / M_PI * t0;
+    int n = round((epoch - cursor) / t0);
     if(n > 0) {
-      FP_TYPE step = delta / (FP_TYPE)n;
+      FP_TYPE step = (epoch - cursor) / n;
       for(int k = 0; k < n; k ++) {
         cursor += step;
-        inst[*ninst] = (int)round((double)cursor);
-        *ninst += 1;
+        inst[*ninst] = round(cursor);
+        (*ninst) ++;
       }
       cursor = epoch;
     }
@@ -673,7 +698,60 @@ static int* llsm_phase_to_instants(
   return inst;
 }
 
-static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model, FP_TYPE* x,
+// Suppress residual subharmonics using frames one pitch period apart.
+static void llsm_reduce_noise_distortion(llsm_parameters param, FP_TYPE* x, int nx,
+    FP_TYPE fs, FP_TYPE* f0, int nf0) {
+  int ni = 0;
+  int* instants = gen_ps_instants(f0, param.a_nhop, nf0, nx, fs, &ni);
+  FP_TYPE** frames = calloc(ni, sizeof(FP_TYPE*));
+  FP_TYPE* gain = calloc(ni, sizeof(FP_TYPE));
+  int* period = calloc(ni, sizeof(int));
+
+  // Estimate all gains before changing any samples in the residual.
+  for(int i = 0; i < ni; i ++) {
+    FP_TYPE f = f0[min(nf0 - 1, instants[i] / param.a_nhop)];
+    period[i] = round(fs / f);
+    frames[i] = fetch_frame(x, nx, instants[i] + period[i], 4 * period[i]);
+    FP_TYPE* current = fetch_frame(x, nx, instants[i], 4 * period[i]);
+    FP_TYPE xx = 0, xy = 0, yy = 0;
+    for(int j = 0; j < 4 * period[i]; j ++) {
+      xx += frames[i][j] * frames[i][j];
+      xy += frames[i][j] * current[j];
+      yy += current[j] * current[j];
+    }
+    FP_TYPE a = -xx - 2 * xy + yy;
+    FP_TYPE b = -2 * xx - 2 * yy;
+    FP_TYPE c = xx - 2 * xy - yy;
+    FP_TYPE delta = b * b - 4 * a * c;
+    gain[i] = xx < 1e-10 ? 0 : -(b + sqrt(fmax(0, delta))) / a * 0.5;
+    free(current);
+  }
+
+  // The median gates the correction. The mix uses the original gain.
+  FP_TYPE* smoothed = medfilt1(gain, ni, 5);
+  for(int i = 2; i < ni - 2; i ++) {
+    int center = instants[i];
+    if(abs(center - instants[i - 2] - 2 * period[i]) < 0.5 * period[i] &&
+       abs(instants[i + 2] - center - 2 * period[i]) < 0.5 * period[i] &&
+       smoothed[i] > 0.15) {
+      FP_TYPE* w = hanning(2 * period[i]);
+      for(int j = 0; j < 2 * period[i]; j ++) {
+        w[j] *= frames[i][j + period[i]];
+        int k = j + center - period[i];
+        if(k >= 0 && k < nx)
+          x[k] = 1.0 / (gain[i] + 1.0) * (gain[i] * w[j] + x[k]);
+      }
+      free(w);
+    }
+  }
+  free(smoothed);
+  free(gain);
+  free(period);
+  free2d(frames, ni);
+  free(instants);
+}
+
+static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
     FP_TYPE* residual, int nx, int fs, int* analysis_instant, FP_TYPE* rf0, int nf0) {
   int nfft = pow(2, ceil(log2(fs * param.a_tfft)));
   int ns = nfft / 2 + 1;
@@ -684,7 +762,7 @@ static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
   FP_TYPE* tmpampl = calloc(param.a_nhar, sizeof(FP_TYPE));
   FP_TYPE* tmpphse = calloc(param.a_nhar, sizeof(FP_TYPE));
 
-  for(int i = 0; i < nf0; i ++) winsize[i] = param.a_nhop * 4;
+  for(int i = 0; i < nf0; i ++) winsize[i] = round(fs * 0.01);
   
   // estimate time-varying PSD
 
@@ -706,10 +784,17 @@ static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
   free2d(noise_spectrogram, nf0);
 
   // extract subband envelopes
-
+  int decimation = fs / 6000;
+  FP_TYPE fs_dec = (FP_TYPE)fs / decimation;
+  int nx_dec = nx / decimation;
+  int nfft_dec = nfft / pow(2, round(log2(decimation)));
+  FP_TYPE* env_dec = calloc(nx_dec, sizeof(FP_TYPE));
+  int* instant_dec = calloc(nf0, sizeof(int));
   for(int i = 0; i < nf0; i ++) {
     if(rf0[i] == 0) winsize[i] = model -> conf.nhop * 2;
     else winsize[i] = round(fs / rf0[i] * 1.8) * 2;
+    instant_dec[i] = analysis_instant[i] / decimation;
+    if(param.a_downsample_envelope) winsize[i] /= decimation;
   }
   // for each noise channel
   for(int b = 0; b < param.a_nnosband; b ++) {
@@ -722,12 +807,12 @@ static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
       filtord -= LLSM_CHEBY_ORDER;
     } else
     if(b == param.a_nnosband - 1) {
-      b_filtered = chebyfilt((param.a_nosbandf[b - 1] > 6000.0 ? x : residual), nx,
+      b_filtered = chebyfilt(residual, nx,
         param.a_nosbandf[b - 1] / fs * 2.0, 0, "highpass");
       favg = (param.a_nosbandf[b - 1] + fs) / 2.0;
       filtord -= LLSM_CHEBY_ORDER;
     } else {
-      b_filtered = chebyfilt((param.a_nosbandf[b - 1] > 6000.0 ? x : residual), nx,
+      b_filtered = chebyfilt(residual, nx,
         param.a_nosbandf[b - 1] / fs * 2.0, param.a_nosbandf[b] / fs * 2.0, "bandpass");
       favg = (param.a_nosbandf[b - 1] + param.a_nosbandf[b]) / 2.0;
     }
@@ -743,11 +828,17 @@ static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
     free(writepath);
 #   endif
 
+    for(int i = 0; i < nx_dec; i ++) env_dec[i] = b_env[i * decimation];
     FP_TYPE** b_spectrogram = (FP_TYPE**)malloc2d(nf0, nfft / 2 + 1, sizeof(FP_TYPE));
     FP_TYPE** b_phasegram   = (FP_TYPE**)malloc2d(nf0, nfft / 2 + 1, sizeof(FP_TYPE));
     FP_TYPE* emin = calloc(nf0, sizeof(FP_TYPE));
-    spectrogram_analyze(b_env, nx, analysis_instant, nf0, winsize, nfft, fs, "blackman",
-      b_spectrogram, b_phasegram, NULL, emin);
+    // Use fs for both transforms and fs_dec for peak picking on the decimated envelope.
+    if(param.a_downsample_envelope)
+      spectrogram_analyze(env_dec, nx_dec, instant_dec, nf0, winsize, nfft_dec, fs, "blackman",
+        b_spectrogram, b_phasegram, NULL, emin);
+    else
+      spectrogram_analyze(b_env, nx, analysis_instant, nf0, winsize, nfft, fs, "blackman",
+        b_spectrogram, b_phasegram, NULL, emin);
     for(int i = 0; i < nf0; i ++)
       model -> frames[i] -> noise -> emin[b] = emin[i];
     free(b_env);
@@ -756,8 +847,13 @@ static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
     for(int i = 0; i < nf0; i ++) {
       if(rf0[i] <= 0.0) continue;
       llsm_sinframe* ieenv = model -> frames[i] -> noise -> eenv[b];
-      int inhare = harmonic_peak_picking(param, b_spectrogram[i], b_phasegram[i],
-        nfft, fs, param.a_nhare, rf0[i], tmpfreq, tmpampl, tmpphse);
+      int inhare;
+      if(param.a_downsample_envelope)
+        inhare = harmonic_peak_picking(param, b_spectrogram[i], b_phasegram[i],
+          nfft_dec, fs_dec, param.a_nhare, rf0[i], tmpfreq, tmpampl, tmpphse);
+      else
+        inhare = harmonic_peak_picking(param, b_spectrogram[i], b_phasegram[i],
+          nfft, fs, param.a_nhare, rf0[i], tmpfreq, tmpampl, tmpphse);
       for(int k = 0; k < inhare; k ++) {
         ieenv -> ampl[k] = tmpampl[k];
         ieenv -> phse[k] = tmpphse[k];
@@ -766,6 +862,8 @@ static void llsm_layer0_analyze_noise(llsm_parameters param, llsm_layer0* model,
     free2d(b_spectrogram, nf0);
     free2d(b_phasegram, nf0);
   }
+  free(env_dec);
+  free(instant_dec);
   
   free(winsize);
   free(tmpfreq);
@@ -826,6 +924,16 @@ llsm_layer0* llsm_layer0_analyze(llsm_parameters param, FP_TYPE* x, int nx, int 
       continue;
     }
     
+    // Re-estimate F0 from up to five harmonics before the full peak search.
+    int nprobe = harmonic_peak_picking(param, spectrogram[i], phasegram[i],
+      nfft, fs, 5, rf0[i], tmpfreq, tmpampl, tmpphse);
+    FP_TYPE mean_f0 = 0;
+    for(int k = 0; k < nprobe; k ++)
+      mean_f0 += tmpfreq[k] / (k + 1.0);
+    mean_f0 /= nprobe;
+    if(fabs(rf0[i] - mean_f0) > 1.0)
+      rf0[i] = mean_f0;
+
     int inhar = harmonic_peak_picking(param, spectrogram[i], phasegram[i],
       nfft, fs, param.a_nhar, rf0[i], tmpfreq, tmpampl, tmpphse);
     if(inhar == 0) {
@@ -888,7 +996,9 @@ llsm_layer0* llsm_layer0_analyze(llsm_parameters param, FP_TYPE* x, int nx, int 
 # endif
 
   // analyze noise component
-  llsm_layer0_analyze_noise(param, model, x, resynth, nx, fs, analysis_instant, rf0, nf0);
+  if(param.a_suppress_subharmonics)
+    llsm_reduce_noise_distortion(param, resynth, nx, fs, rf0, nf0);
+  llsm_layer0_analyze_noise(param, model, resynth, nx, fs, analysis_instant, rf0, nf0);
 
   free(resynth);
   free(rf0);
@@ -898,6 +1008,7 @@ llsm_layer0* llsm_layer0_analyze(llsm_parameters param, FP_TYPE* x, int nx, int 
   return model;
 }
 
+#ifndef MORESAMPLER_ARCH
 void llsm_layer0_phaseshift(llsm_layer0* dst, FP_TYPE* phaseshift) {
   int nfrm = dst -> conf.nfrm;
   for(int i = 0; i < nfrm; i ++) {
@@ -913,24 +1024,23 @@ void llsm_layer0_phaseshift(llsm_layer0* dst, FP_TYPE* phaseshift) {
     }
   }
 }
+#endif
 
 // interpolate two adjacent layer-0 frames over one hop
 static FP_TYPE* llsm_gensin_overlap_or_synth(
-    FP_TYPE* amp0, FP_TYPE* ph0, int n0,
-    FP_TYPE* amp1, FP_TYPE* ph1, int n1,
+    FP_TYPE* amp0, FP_TYPE* ph0, FP_TYPE* amp1, FP_TYPE* ph1, int n0, int n1,
     FP_TYPE f0_0, FP_TYPE f0_1, int fs, int count)
 {
   FP_TYPE* y = calloc(count, sizeof(FP_TYPE));
-  int n = n0 > n1 ? n0 : n1;
   int i, t;
   FP_TYPE count_over_fs = (FP_TYPE)count / (FP_TYPE)fs;
 
   if(f0_0 <= 0.0) f0_0 = f0_1;
   if(f0_1 <= 0.0) f0_1 = f0_0;
-  for(i = 0; i < n; i ++) {
-    FP_TYPE k = (FP_TYPE)i + 1.0;
-    FP_TYPE fmid = (k * f0_0 + (k * f0_1 - k * f0_0) * 0.5)
-      * 2.0 * M_PI * count_over_fs;
+  for(i = 0; i < max(n0, n1); i ++) {
+    FP_TYPE freq0 = (i + 1.0) * f0_0;
+    FP_TYPE freq1 = (i + 1.0) * f0_1;
+    FP_TYPE fmid = (freq0 + (freq1 - freq0) * 0.5) * (2.0 * M_PI) * count_over_fs;
     FP_TYPE p0, p1, p1u;
     FP_TYPE a0, a1;
     if(i >= n0) {
@@ -949,7 +1059,8 @@ static FP_TYPE* llsm_gensin_overlap_or_synth(
     }
     if(i >= n0) p0 = p1 - fmid;
     if(i >= n1) p1 = p0 + fmid;
-    p1u = wrap(p1 - (fmid + p0)) + (fmid + p0);
+    FP_TYPE predicted = fmid + p0;
+    p1u = wrap(p1 - predicted) + predicted;
     for(t = 0; t < count; t ++) {
       FP_TYPE u = (FP_TYPE)t / (FP_TYPE)count;
       FP_TYPE a = a0 + (a1 - a0) * u;
@@ -967,8 +1078,6 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
   int nfft = nhop * 4;
   llsm_output* ret = malloc(sizeof(llsm_output));
   ret -> fs = fs;
-  ret -> instants = NULL;
-  ret -> ninst = 0;
   int* ny = & ret -> ny;
   int frm0 = max(0, (param.s_n0 - nfft) / nhop);
   int frm1 = param.s_n1 == 0 ? nfrm : min(nfrm, (param.s_n1 + nfft) / nhop);
@@ -980,8 +1089,8 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
     f0[i] = model -> frames[i] -> f0;
 
   // shifted harmonic phases; kept for harmonic synth and noise-envelope shift from ph0 (moresampler only)
-  FP_TYPE* ph0 = calloc(nfrm, sizeof(FP_TYPE));
   FP_TYPE** phse_har = calloc(nfrm, sizeof(FP_TYPE*));
+  FP_TYPE* ph0 = calloc(nfrm, sizeof(FP_TYPE));
   {
     FP_TYPE cumulative = 0.0f;
     FP_TYPE* ph_off;
@@ -991,35 +1100,22 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
       llsm_sinframe* sinu = model -> frames[i] -> sinu;
       FP_TYPE f_curr;
       FP_TYPE f_next;
-      int nhar;
       if(sinu -> nhar <= 0)
         continue;
-      nhar = sinu -> nhar;
-      if(param.s_use_sinu_phase)
-        ph0[i] = sinu -> phse[0];
-      else
-        ph0[i] = wrap(cumulative);
-      f_curr = f0[i];
-      f_next = f_curr;
-      if(i != nfrm - 1 && f0[i + 1] != 0.0f)
-        f_next = f0[i + 1];
-      if(f_curr == 0.0f && i != nfrm - 1)
-        f_curr = f0[i + 1];
-      cumulative += (FP_TYPE)(2.0 * M_PI) * (0.5f * (f_curr + f_next))
-                  * (FP_TYPE)nhop / (FP_TYPE)fs;
-      phse_har[i] = calloc(nhar, sizeof(FP_TYPE));
-      for(j = 0; j < nhar; j ++)
-        phse_har[i][j] = (FP_TYPE)(j + 1) * (ph0[i] - sinu -> phse[0])
-                       + sinu -> phse[j];
+      ph0[i] = param.s_use_sinu_phase ? sinu -> phse[0] : wrap(cumulative);
+      f_curr = f0[i] == 0 && i != nfrm - 1 ? f0[i + 1] : f0[i];
+      f_next = i != nfrm - 1 && f0[i + 1] != 0 ? f0[i + 1] : f0[i];
+      cumulative += (f_curr + (f_next - f_curr) * 0.5) * nhop / fs * 2.0 * M_PI;
+      phse_har[i] = calloc(sinu -> nhar, sizeof(FP_TYPE));
+      for(j = 0; j < sinu -> nhar; j ++)
+        phse_har[i][j] = (j + 1.0) * (ph0[i] - sinu -> phse[0]) + sinu -> phse[j];
     }
     ph_off = llsm_smooth_phase_offset(phse_har, model);
     ph_inst = calloc(nfrm, sizeof(FP_TYPE));
     for(i = 0; i < nfrm; i ++) {
-      if(phse_har[i] != NULL)
-        ph_inst[i] = phse_har[i][0];
-      else
-        ph_inst[i] = 0.0f;
+      ph_inst[i] = phse_har[i] ? phse_har[i][0] : 0;
     }
+    ret -> ninst = 0;
     ret -> instants = llsm_phase_to_instants(
         ph_inst, ph_off, model, (FP_TYPE)fs, & ret -> ninst);
     free(ph_off);
@@ -1033,8 +1129,8 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
       llsm_sinframe* sinu0 = model -> frames[i] -> sinu;
       llsm_sinframe* sinu1 = model -> frames[i + 1] -> sinu;
       FP_TYPE* sfrm = llsm_gensin_overlap_or_synth(
-        sinu0 -> ampl, phse_har[i], sinu0 -> nhar,
-        sinu1 -> ampl, phse_har[i + 1], sinu1 -> nhar,
+        sinu0 -> ampl, phse_har[i], sinu1 -> ampl, phse_har[i + 1],
+        sinu0 -> nhar, sinu1 -> nhar,
         f0[i], f0[i + 1], fs, nhop);
       for(int j = 0; j < nhop; j ++)
         y_sin[tn + j] = sfrm[j];
@@ -1050,16 +1146,14 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
   for(int b = 0; b < model -> conf.nnosband; b ++) {
     FP_TYPE* b_env = calloc(*ny, sizeof(FP_TYPE));
     FP_TYPE* b_env_mix = calloc(*ny, sizeof(FP_TYPE));
-    FP_TYPE** phse_eenv = calloc(nfrm, sizeof(FP_TYPE*));
+    FP_TYPE** phse_eenv = (FP_TYPE**)malloc2d(nfrm, model -> conf.nhare, sizeof(FP_TYPE));
 
     for(int i = 0; i < nfrm; i ++) {
-      llsm_sinframe* sinu = model -> frames[i] -> sinu;
       llsm_sinframe* ieenv = model -> frames[i] -> noise -> eenv[b];
-      phse_eenv[i] = calloc(model -> conf.nhare, sizeof(FP_TYPE));
-      if(sinu -> nhar > 0) {
+      if(model -> frames[i] -> sinu -> nhar > 0) {
         for(int k = 0; k < ieenv -> nhar; k ++)
-          phse_eenv[i][k] = ((FP_TYPE)k + 1.0f)
-              * (ph0[i] - sinu -> phse[0]) + ieenv -> phse[k];
+          phse_eenv[i][k] = (k + 1.0)
+              * (ph0[i] - model -> frames[i] -> sinu -> phse[0]) + ieenv -> phse[k];
       }
     }
     
@@ -1076,9 +1170,7 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
           b_env[tn + j - nhop] += b_env_frame[j] * ola_window[j];
       free(b_env_frame);
     }
-    for(int i = 0; i < nfrm; i ++)
-      free(phse_eenv[i]);
-    free(phse_eenv);
+    free2d(phse_eenv, nfrm);
     
     // generate band-limited noise
     int filtord = LLSM_CHEBY_ORDER * 2;
@@ -1111,10 +1203,9 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
       for(int j = 0; j < nhop * 2; j ++)
         hfrm[j] *= sqrt(1.0 / (havg + 1e-8)); // in case havg is very small
       
-      for(int j = 0; j < nhop * 2; j ++)
-        efrm[j] += model -> frames[i] -> noise -> emin[b];
       for(int j = 0; j < nhop * 2; j ++) {
-        efrm[j] = max(1e-7, efrm[j]);
+        efrm[j] += model -> frames[i] -> noise -> emin[b];
+        efrm[j] = max(1e-8, efrm[j]);
       }
       
       for(int j = 0; j < nhop * 2; j ++)
@@ -1137,9 +1228,7 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
     free(b_env);
   }
   free(ph0);
-  for(int i = 0; i < nfrm; i ++)
-    free(phse_har[i]);
-  free(phse_har);
+  free2d(phse_har, nfrm);
   free(f0);
   free(s);
 
@@ -1163,28 +1252,29 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
     for(i = frm0; i < frm1; i ++) {
       llsm_wave* wave = model -> frames[i] -> wave;
       FP_TYPE ratio;
-      int out_n = 0;
+      int out_n;
       FP_TYPE* resampled;
       int fade_len;
       int start;
       int j;
       if(wave == NULL)
         continue;
-      ratio = (FP_TYPE)(fs / wave -> fs);
-      resampled = cig_rresample(wave -> samples, wave -> nsample, ratio, & out_n);
-      start = i * nhop + (int)round((double)(wave -> t0 * (FP_TYPE)fs));
+      out_n = wave -> nsample;
+      ratio = (FP_TYPE)(param.s_fs / wave -> fs);
+      resampled = cig_rresample(wave -> samples, out_n, ratio, & out_n);
+      int offset = round(wave -> t0 * param.s_fs);
+      start = i * nhop + offset;
       fade_len = out_n > 0x7FF ? 0x400 : out_n / 2;
       for(j = 0; j < fade_len; j ++) {
-        FP_TYPE g = (FP_TYPE)j / (FP_TYPE)fade_len;
-        resampled[j] *= g;
-        resampled[out_n - j - 1] *= g;
+        resampled[j] *= (FP_TYPE)j / fade_len;
+        resampled[out_n - j - 1] *= (FP_TYPE)j / fade_len;
       }
       for(j = 0; j < out_n; j ++) {
         int pos = start + j;
-        if(pos <= 0 || pos >= *ny)
+        if(pos >= *ny || pos <= 0)
           continue;
         if(j < fade_len)
-          y_nos[pos] *= 1.0f - (FP_TYPE)j / (FP_TYPE)fade_len;
+          y_nos[pos] *= 1.0 - (FP_TYPE)j / (FP_TYPE)fade_len;
         else if(j > out_n - fade_len)
           y_nos[pos] *= (FP_TYPE)(j - out_n + fade_len) / (FP_TYPE)fade_len;
         else
@@ -1193,10 +1283,10 @@ llsm_output* llsm_layer0_synthesize(llsm_parameters param, llsm_layer0* model) {
       }
       free(resampled);
     }
-    for(i = 0; i < *ny; i ++)
-      y_nos[i] += y_wave[i];
     {
       FP_TYPE* y_mix = calloc(*ny, sizeof(FP_TYPE));
+      for(i = 0; i < *ny; i ++)
+        y_nos[i] += y_wave[i];
       for(i = 0; i < *ny; i ++)
         y_mix[i] = y_sin[i] + y_nos[i];
       ret -> y = y_mix;
