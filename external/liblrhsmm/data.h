@@ -1,7 +1,7 @@
 /*
   liblrhsmm
   ===
-  Copyright (c) 2016-2017 Kanru Hua. All rights reserved.
+  Copyright (c) 2016 Kanru Hua. All rights reserved.
 
   This file is part of liblrhsmm.
 
@@ -23,7 +23,7 @@
 #define LRHSMM_DATA_H
 
 typedef struct {
-  FP_TYPE** data;  // stream-wise array of matrices (time * dimension)
+  FP_TYPE** data;   // stream-wise array of matrices (time * dimension)
   int nstream, nt;
   int* ndim;       // dimension of each stream
 } lrh_observ;
@@ -32,16 +32,11 @@ typedef struct {
 #define lrh_obm(obj, t, i, l) (((obj) -> data[l])[(t) * ((obj) -> ndim[l]) + i])
 
 typedef struct {
-  int* time;       // right boundary of each segment
+  int* time;       // right boundary of each segmentation
   int** outstate;  // stream-wise array of vectors of indices of output pdfs in lrh_stream
   int* durstate;   // vector of indices of duration pdfs in lrh_model
   int nstream;
   int nseg;
-
-  int**     djump_out; // jump delta (out-bound), terminates in 1
-  FP_TYPE** pjump_out; // jump probability (out-bound), terminates in next-trans prob.
-  int**     djump_in;  // jump delta (in-bound), terminates in -1
-  FP_TYPE** pjump_in;  // jump probability (in-bound), terminates in prev-trans prob.
 } lrh_seg;
 
 // container for unsegmented data
@@ -67,7 +62,6 @@ lrh_seg* lrh_seg_copy(lrh_seg* src);
 lrh_segset* lrh_segset_copy(lrh_segset* src);
 void lrh_delete_observ(lrh_observ* dst);
 void lrh_delete_seg(lrh_seg* dst);
-void lrh_seg_buildjumps(lrh_seg* dst);
 
 lrh_observset* lrh_create_empty_observset(int nsample);
 lrh_segset* lrh_create_empty_segset(int nsample);
@@ -76,8 +70,5 @@ void lrh_delete_segset(lrh_segset* dst);
 
 // regroup observation and segmentation into smaller units
 lrh_dataset* lrh_regroup_data(lrh_observset* srcobset, lrh_segset* srcsgset, int unitsize);
-
-// shuffle the segments based on the sequence returned from lrh_viterbi
-lrh_seg* lrh_seg_shuffle(lrh_seg* src, int* shufidx);
 
 #endif

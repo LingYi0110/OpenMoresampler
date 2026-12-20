@@ -42,7 +42,6 @@ typedef struct {
   FP_TYPE* mean;   // matrix of the mean vector in each mixture
   FP_TYPE* var;    // matrix of the diagonal variance vector in each mixture
   FP_TYPE* weight; // vector of mixture weights
-  FP_TYPE* vfloor; // matrix of variance floor, associated with var
 
   FP_TYPE* _tmp_term; // vector of constant terms (one for each mixture component)
   int nmix, ndim;  // number of mixture and dimension
@@ -59,9 +58,8 @@ typedef struct {
 
 #define lrh_gmmu(obj, k, i) (((obj) -> mean)[k * ((obj) -> ndim) + i]) // access mean of mixture k, dimension i
 #define lrh_gmmv(obj, k, i) (((obj) -> var )[k * ((obj) -> ndim) + i]) // access variance of mixture k, dimension i
-#define lrh_gmmvf(obj, k, i) (((obj) -> vfloor)[k * ((obj) -> ndim) + i]) // access variance floor
-#define lrh_gmmvs(obj, k, i) (((obj) -> valsum)[k * ((obj) -> ndim) + i]) // access 1st momentum sum
-#define lrh_gmmss(obj, k, i) (((obj) -> sqrsum)[k * ((obj) -> ndim) + i]) // access 2nd momentum sum
+#define lrh_gmmvs(obj, k, i) (((obj) -> valsum)[k * ((obj) -> ndim) + i])
+#define lrh_gmmss(obj, k, i) (((obj) -> sqrsum)[k * ((obj) -> ndim) + i])
 
 typedef struct {
   lrh_gmm** gmms; // array of Gaussian mixture models
@@ -106,7 +104,6 @@ lrh_gmm* lrh_combine_gmm(lrh_gmm** src, int nsrc);
 // increase the number of mixture components by iteratively splitting the largest component
 void lrh_gmm_mixinc(lrh_gmm* dst, int nmix, FP_TYPE d);
 // calculate constant values before doing inference
-void lrh_gmm_precompute(lrh_gmm* dst);
 void lrh_model_precompute(lrh_model* dst);
 
 lrh_gmm_stat* lrh_gmm_stat_from_gmm(lrh_gmm* src);

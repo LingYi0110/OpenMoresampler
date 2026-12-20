@@ -1,7 +1,7 @@
 /*
   liblrhsmm
   ===
-  Copyright (c) 2016-2017 Kanru Hua. All rights reserved.
+  Copyright (c) 2016 Kanru Hua. All rights reserved.
 
   This file is part of liblrhsmm.
 
@@ -37,7 +37,6 @@
   int* s_ = calloc(nt * nseg, sizeof(int));
   int* reseg = calloc(nseg, sizeof(int));
   int* states = calloc(nt, sizeof(int));
-  #define s(t, i) s_[(t) * nseg + (i)]
 # endif
 
   for(int t = 0; t < nt; t ++)
@@ -63,7 +62,7 @@
       FP_TYPE p;
 
       // j -> j
-      p = a(t - 1, j) + log(pstay) * lrh_daem_temperature;
+      p = a(t - 1, j) + log(pstay);
 #     ifdef VITERBI
       if(p > maxlg) {
         maxlg = p;
@@ -76,7 +75,7 @@
       // j - 1 -> j
       if(j > 0) {
         FP_TYPE ptrans = 1.0 / max(1.01, model -> durations[seg -> durstate[j - 1]] -> mean);
-        p = a(t - 1, j - 1) + log(ptrans) * lrh_daem_temperature;
+        p = a(t - 1, j - 1) + log(ptrans);
 #       ifdef VITERBI
         if(p > maxlg) {
           maxlg = p;

@@ -790,7 +790,7 @@ void otogen_align(otogen_ctx *ctx, int geometric)
 
         lrh_inference_stprune = (FP_TYPE)ctx->infer_nt[i];
         if (geometric) {
-            outp = lrh_sample_outputprob(ctx->model, ob, seg);
+            outp = lrh_sample_outputprob_lg_full(ctx->model, ob, seg);
             path = lrh_viterbi_geometric(ctx->model, seg, outp, ob->nt, NULL);
         } else {
             outp = lrh_sample_outputprob_lg(ctx->model, ob, seg);

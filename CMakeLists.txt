@@ -106,8 +106,12 @@ set(LLSM_SOURCES
 )
 set_property(SOURCE ${LLSM_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -Og)
 
+# Otogen accumulates HSMM statistics serially.
+set_property(SOURCE external/liblrhsmm/estimate.c APPEND PROPERTY COMPILE_OPTIONS -fno-openmp)
+
 if(MINGW)
-    set_property(SOURCE external/ciglet/ciglet-all.c APPEND PROPERTY COMPILE_DEFINITIONS
+    set_property(SOURCE external/ciglet/ciglet-all.c external/liblrhsmm/estimate.c
+        APPEND PROPERTY COMPILE_DEFINITIONS
         __USE_MINGW_ANSI_STDIO=0)
 endif()
 
@@ -141,11 +145,9 @@ set(MORESAMPLER_SOURCES
     external/libaiff/iff.c
     external/libaiff/lpcm.c
     external/libaiff/pascal.c
-    # external: libgvps (Viterbi for nebula_est / phase unwrap)
-    external/libgvps/gvps_obsrv.c
-    external/libgvps/gvps_full.c
+    # Nebula and phase unwrapping use only the sampled Viterbi variants.
     external/libgvps/gvps_sampled.c
-    external/libgvps/gvps_variable.c
+    external/libgvps/gvps_obsrv.c
     # external: libllsm
     ${LLSM_SOURCES}
     # external: mrq
@@ -169,12 +171,11 @@ set(MORESAMPLER_SOURCES
     # external: liblrhsmm
     external/liblrhsmm/common.c
     external/liblrhsmm/math-funcs.c
-    external/liblrhsmm/mempool.c
     external/liblrhsmm/model.c
     external/liblrhsmm/data.c
-    external/liblrhsmm/generate.c
     external/liblrhsmm/inference.c
     external/liblrhsmm/estimate.c
+    external/liblrhsmm/mempool.c
 )
 
 # Lua 5.3.3 runtime core (no lua.c or luac.c).

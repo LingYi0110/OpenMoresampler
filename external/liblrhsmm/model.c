@@ -33,8 +33,6 @@ lrh_gmm* lrh_create_gmm(int nmix, int ndim) {
   ret -> mean = calloc(nmix * ndim, sizeof(FP_TYPE));
   ret -> var = calloc(nmix * ndim, sizeof(FP_TYPE));
   ret -> weight = calloc(nmix, sizeof(FP_TYPE));
-
-  ret -> vfloor = calloc(nmix * ndim, sizeof(FP_TYPE));
   ret -> _tmp_term = calloc(nmix, sizeof(FP_TYPE));
   ret -> nmix = nmix;
   ret -> ndim = ndim;
@@ -98,7 +96,6 @@ void lrh_delete_gmm(lrh_gmm* dst) {
   if(dst == NULL) return;
   free(dst -> mean);
   free(dst -> var);
-  free(dst -> vfloor);
   free(dst -> weight);
   free(dst -> _tmp_term);
   free(dst);
@@ -134,7 +131,6 @@ lrh_gmm* lrh_gmm_copy(lrh_gmm* src) {
   lrh_gmm* ret = lrh_create_gmm(src -> nmix, src -> ndim);
   memcpy(ret -> mean, src -> mean, sizeof(FP_TYPE) * src -> nmix * src -> ndim);
   memcpy(ret -> var , src -> var , sizeof(FP_TYPE) * src -> nmix * src -> ndim);
-  memcpy(ret -> vfloor, src -> vfloor, sizeof(FP_TYPE) * src -> nmix * src -> ndim);
   memcpy(ret -> weight, src -> weight, sizeof(FP_TYPE) * src -> nmix);
   return ret;
 }
@@ -169,9 +165,7 @@ lrh_gmm* lrh_combine_gmm(lrh_gmm** src, int nsrc) {
   for(int i = 0; i < nsrc; i ++)
     for(int j = 0; j < src[i] -> ndim; j ++) {
       ret -> mean[n] = src[i] -> mean[j];
-      ret -> vfloor[n] = src[i] -> vfloor[j];
-      ret -> var[n] = src[i] -> var[j];
-      n ++;
+      ret -> var[n ++] = src[i] -> var[j];
     }
   return ret;
 }
@@ -191,7 +185,6 @@ static void lrh_gmm_mixuniinc(lrh_gmm* dst, FP_TYPE d) {
     lrh_gmmu(dst, ndst, i) = lrh_gmmu(dst, nsrc, i) + sqrt(lrh_gmmv(dst, nsrc, i)) * d;
     lrh_gmmv(dst, ndst, i) = lrh_gmmv(dst, nsrc, i);
     lrh_gmmu(dst, nsrc, i) -= sqrt(lrh_gmmv(dst, nsrc, i)) * d;
-    lrh_gmmvf(dst, ndst, i) = lrh_gmmvf(dst, nsrc, i);
   }
   dst -> nmix ++;
 }
@@ -200,9 +193,7 @@ void lrh_gmm_mixinc(lrh_gmm* dst, int nmix, FP_TYPE d) {
   if(dst -> nmix >= nmix) return;
   dst -> mean = realloc(dst -> mean, sizeof(FP_TYPE) * nmix * dst -> ndim);
   dst -> var  = realloc(dst -> var , sizeof(FP_TYPE) * nmix * dst -> ndim);
-  dst -> vfloor = realloc(dst -> vfloor, sizeof(FP_TYPE) * nmix * dst -> ndim);
   dst -> weight = realloc(dst -> weight, sizeof(FP_TYPE) * nmix);
-  dst -> _tmp_term = realloc(dst -> _tmp_term, sizeof(FP_TYPE) * nmix);
   while(dst -> nmix != nmix)
     lrh_gmm_mixuniinc(dst, d);
 /*
@@ -219,33 +210,27 @@ void lrh_gmm_mixinc(lrh_gmm* dst, int nmix, FP_TYPE d) {
 */
 }
 
-void lrh_gmm_precompute(lrh_gmm* dst) {
-  if(dst -> _tmp_term[0] == LRH_UNINITIALIZED) {
-    for(int k = 0; k < dst -> nmix; k ++) {
-      FP_TYPE mul = 0;
-      for(int j = 0; j < dst -> ndim; j ++)
-        mul -= log(lrh_gmmv(dst, k, j) * 2.0 * M_PI);
-      dst -> _tmp_term[k] = mul;
-    }
-  }
-}
-
 void lrh_model_precompute(lrh_model* dst) {
-# pragma omp critical
   for(int l = 0; l < dst -> nstream; l ++) {
     for(int i = 0; i < dst -> streams[l] -> ngmm; i ++) {
       lrh_gmm* igmm = dst -> streams[l] -> gmms[i];
       if(igmm -> nmix == 0) continue;
-      lrh_gmm_precompute(igmm);
+      if(igmm -> _tmp_term[0] == LRH_UNINITIALIZED) {
+        for(int k = 0; k < igmm -> nmix; k ++) {
+          FP_TYPE mul = 0;
+          for(int j = 0; j < igmm -> ndim; j ++)
+            mul -= log(lrh_gmmv(igmm, k, j) * 2.0 * M_PI);
+          igmm -> _tmp_term[k] = mul;
+        }
+      }
     }
   }
-# pragma omp critical
   for(int i = 0; i < dst -> nduration; i ++) {
     lrh_duration* idur = dst -> durations[i];
     if(idur -> _tmp_term == LRH_UNINITIALIZED) {
       idur -> _tmp_prep = realloc(idur -> _tmp_prep, lrh_precompute_duration * sizeof(FP_TYPE));
       for(int j = 0; j < lrh_precompute_duration; j ++)
-        idur -> _tmp_prep[j] = lrh_duration_logp(idur, j) * lrh_daem_temperature;
+        idur -> _tmp_prep[j] = lrh_duration_logp(idur, j);
     }
   }
 }

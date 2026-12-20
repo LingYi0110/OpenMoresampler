@@ -1,7 +1,7 @@
 /*
   liblrhsmm
   ===
-  Copyright (c) 2016-2017 Kanru Hua. All rights reserved.
+  Copyright (c) 2016 Kanru Hua. All rights reserved.
 
   This file is part of liblrhsmm.
 
@@ -51,7 +51,6 @@ void lrh_gmm_update(lrh_gmm* dst, lrh_gmm_stat* src, int geometric) {
       lrh_gmmu(dst, k, i) = lrh_gmmvs(src, k, i) / wk;
       lrh_gmmv(dst, k, i) = lrh_gmmss(src, k, i) / wk - lrh_gmmu(dst, k, i) * lrh_gmmu(dst, k, i);
       lrh_gmmv(dst, k, i) = fmax(lrh_gmmv(dst, k, i), lrh_output_vfloor);
-      lrh_gmmv(dst, k, i) = fmax(lrh_gmmv(dst, k, i), lrh_gmmvf(dst, k, i));
     }
     dst -> _tmp_term[k] = LRH_UNINITIALIZED;
   }
@@ -177,11 +176,10 @@ void lrh_collect_ocp_geometric(lrh_model_stat* dst, lrh_observ* observ, lrh_seg*
 FP_TYPE lrh_estimate(lrh_model_stat* dst, lrh_model* h, lrh_observ* observ, lrh_seg* seg) {
   lrh_mempool* pool = lrh_create_mempool(1024 * 1024);
   FP_TYPE* outp     = lrh_sample_outputprob_lg(h, observ, seg);
-  FP_TYPE* a        = lrh_forward(h, seg, outp, observ -> nt, NULL);
-  FP_TYPE* b        = lrh_backward(h, seg, outp, observ -> nt, NULL);
-  FP_TYPE total     = lrh_total(a, b, observ -> nt, seg -> nseg, 0);
-
-  lrh_pslice* docp  = lrh_durocp(h, seg, a, b, outp, total, observ -> nt, pool);
+  FP_TYPE* a        = lrh_forward(h, seg, outp, observ -> nt);
+  FP_TYPE* b        = lrh_backward(h, seg, outp, observ -> nt);
+  FP_TYPE total     = lrh_total_backward(b, outp, seg -> nseg);
+  lrh_pslice* docp = lrh_durocp(h, seg, a, b, outp, total, observ -> nt, pool);
   free(a); free(b); free(outp);
   FP_TYPE* socp     = lrh_stocp(h, seg, docp, observ -> nt);
 
@@ -189,7 +187,9 @@ FP_TYPE lrh_estimate(lrh_model_stat* dst, lrh_model* h, lrh_observ* observ, lrh_
   for(int i = 0; i < h -> nstream; i ++)
     mocp[i] = lrh_mixocp(h, observ, seg, socp, i, pool);
 
+#ifdef _OPENMP
 # pragma omp critical
+#endif
   lrh_collect_ocp(dst, observ, seg, docp, socp, mocp);
   
   for(int i = 0; i < h -> nstream; i ++)
@@ -214,7 +214,9 @@ FP_TYPE lrh_estimate_geometric(lrh_model_stat* dst, lrh_model* h, lrh_observ* ob
   for(int i = 0; i < h -> nstream; i ++)
     mocp[i] = lrh_mixocp_geometric(h, observ, seg, socp, i, pool);
 
+#ifdef _OPENMP
 # pragma omp critical
+#endif
   lrh_collect_ocp_geometric(dst, observ, seg, strp, socp, mocp);
   
   for(int i = 0; i < h -> nstream; i ++)
@@ -223,4 +225,3 @@ FP_TYPE lrh_estimate_geometric(lrh_model_stat* dst, lrh_model* h, lrh_observ* ob
   lrh_delete_mempool(pool);
   return total;
 }
-
