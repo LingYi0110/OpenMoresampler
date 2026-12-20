@@ -153,7 +153,6 @@ set(MORESAMPLER_SOURCES
     # external: mrq
     external/mrq/mrq.c
     # nebula (model, IF/SNR features, F0 estimation/refinement)
-    nebula/nebula_model.c
     nebula/nebula_features.c
     nebula/nebula_f0.c
     nebula/nebula_wave.c

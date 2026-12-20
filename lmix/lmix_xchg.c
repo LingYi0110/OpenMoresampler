@@ -479,7 +479,7 @@ static llsm_nosframe *lmix_nosframe_from_xchg(xchg_node *node, int version)
                 w = (int16_t *)(p + off);
                 for (int j = 0; j < nh; ++j)
                     eenv->phse[j] =
-                        (FP_TYPE)w[j] * 0.000030518509f * 3.141592653589793f;
+                        (FP_TYPE)w[j] * 0.000030518509f * 3.141592653589793;
                 off += 2 * nh;
             }
         }
@@ -611,7 +611,7 @@ static lmix_frame *lmix_frame_from_xchg(xchg_node *node, int version)
                     (FP_TYPE *)calloc((size_t)nmagn, sizeof(FP_TYPE));
                 for (int i = 0; i != nhar; ++i)
                     frame->vs_har_phse[i] =
-                        (FP_TYPE)ph[i] * 0.000030518509f * 3.141592653589793f;
+                        (FP_TYPE)ph[i] * 0.000030518509f * 3.141592653589793;
                 lmix_unpack_float_deltas(
                     frame->vt_magn, p + 16 + 2 * nhar, nmagn);
             }

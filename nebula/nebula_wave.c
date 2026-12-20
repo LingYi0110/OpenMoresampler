@@ -8,17 +8,7 @@
 
 // two-pass F0: coarse nebula_est, then refine
 float *f0_from_wave(
-    float fmin, float fmax,
-    float thop,
-    int use_peak_likelihood,
-    int skip_voicing,
-    float dither_level,
-    float voicing_time_const,
-    float viterbi_sigma,
-    float lmap_smooth,
-    float voicing_mu,
-    float voicing_var,
-    int n_pass, int nhar, int kalman_win,
+    nebula_options opt,
     float *x, int nx,
     int fs,
     int *out_nfrm)
@@ -27,14 +17,9 @@ float *f0_from_wave(
 
     float fs_f = (float)fs;
 
-    nebula_result *r0 = nebula_est(
-        fmin, fmax,
-        0.03f,
-        use_peak_likelihood, skip_voicing,
-        dither_level, voicing_time_const, viterbi_sigma,
-        lmap_smooth, voicing_mu, voicing_var,
-        n_pass, nhar, kalman_win,
-        x, nx, fs_f);
+    nebula_options coarse = opt;
+    coarse.thop = 0.03f;
+    nebula_result *r0 = nebula_est(coarse, x, nx, fs_f);
 
     int nfrm = r0->nfrm;
     int width = r0->lmap_width;
@@ -69,14 +54,15 @@ float *f0_from_wave(
 
     free(row_max);
     free(idx);
-    // argsort value buffer is left allocated
+    free(sorted);
     nebula_result_free(r0);
 
     float *xd = (float *)calloc((size_t)nx, sizeof(float));
+    float peak = 0.0f;
     if (nx > 0) {
         for (int i = 0; i < nx; i++)
             xd[i] = fabsf(x[i]);
-        float peak = maxfp(xd, nx);
+        peak = maxfp(xd, nx);
 
         for (int i = 0; i < nx; i++) {
             float xi = x[i];
@@ -84,31 +70,25 @@ float *f0_from_wave(
         }
     }
 
-    nebula_result *r1 = nebula_est(
-        fmin, fmax,
-        thop,
-        1, skip_voicing,
-        dither_level, voicing_time_const, viterbi_sigma,
-        2.0f, voicing_mu, voicing_var,
-        n_pass, nhar, kalman_win,
-        xd, nx, fs_f);
+    opt.use_peak_likelihood = 1;
+    opt.lmap_smooth = 2.0f;
+    nebula_result *r1 = nebula_est(opt, xd, nx, fs_f);
 
     *out_nfrm = r1->nfrm;
     free(xd);
 
     int all_uv = 1;
-    if (r1->nfrm > 0) {
+    // Silence has no harmonic phase for the refinement pass.
+    if (peak > 0.0f) {
         for (int i = 0; i < r1->nfrm; i++) {
             if (r1->f0[i] != 0.0f) {
                 all_uv = 0;
                 break;
             }
         }
-    } else {
-        all_uv = 1;
     }
 
-    if (all_uv || r1->nfrm <= 0) {
+    if (all_uv) {
         log_tee_printf(
             "biased_f0_estimation: input is unvoiced; no need for refinement.\n");
         float *out = (float *)calloc((size_t)r1->nfrm, sizeof(float));
@@ -119,11 +99,7 @@ float *f0_from_wave(
     log_tee_printf("biased_f0_estimation: refining...\n");
     {
         float *out = biased_f0_estimation(
-            fmin, fmax, thop,
-            1, skip_voicing,
-            dither_level, voicing_time_const, viterbi_sigma,
-            2.0f, voicing_mu, voicing_var,
-            n_pass, nhar, kalman_win,
+            opt,
             x, nx, fs_f,
             r1->f0, r1->nfrm);
         nebula_result_free(r1);

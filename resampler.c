@@ -41,7 +41,7 @@ int main_resampler(int argc, char **argv)
     if (args->u != 0) {
         lmix = lmix_from_file_direct(args->in_path);
     } else {
-        omp_set_num_threads(omp_get_max_threads());
+        omp_set_num_threads(omp_get_num_procs());
         lmix = lmix_from_file(
             args->in_path, fmax(args->offset - 0.05, 0.0),
             args->end_blank < 0.0f ? args->offset - args->end_blank : -args->end_blank,

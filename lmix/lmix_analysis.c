@@ -599,23 +599,21 @@ lmix_data *lmix_from_file(
         FP_TYPE path_f0 = f0_from_dirname(path);
         hop = hop_from_fs(wav_fs);
         log_file_printf("f0_from_wave: initializing analysis...\n");
-        FP_TYPE fmin = g_analysis_f0_min;
-        FP_TYPE fmax = g_analysis_f0_max;
+        nebula_options opt = nebula_init((FP_TYPE)hop / (FP_TYPE)wav_fs);
+        opt.fmin = g_analysis_f0_min;
+        opt.fmax = g_analysis_f0_max;
         if (g_analysis_f0_range_from_path && path_f0 != 0.0f) {
             log_tee_printf(
                 "f0_from_wave: average f0 estimated from directory name = %fHz\n",
                 path_f0);
-            fmin = 0.6f * path_f0;
-            fmax = 1.7f * path_f0;
+            opt.fmin = 0.6f * path_f0;
+            opt.fmax = 1.7f * path_f0;
         }
-        int biased = g_analysis_biased_f0_estimation != 0;
-        FP_TYPE dither = biased ? 0.05f : 0.1f;
+        opt.skip_voicing = g_analysis_biased_f0_estimation != 0;
+        opt.dither_level = opt.skip_voicing ? 0.05f : 0.1f;
         if ((unsigned int)g_load_frq <= 1U) {
             log_file_printf("f0_from_wave: estimating pitch...\n");
-            f0 = f0_from_wave(
-                fmin, fmax, (FP_TYPE)hop / (FP_TYPE)wav_fs,
-                1, biased, dither, 0.2f, 2.0f, 1.5f, 0.0f, 0.0f,
-                3, 10, 10, wav, wav_nsample, wav_fs, &nf0);
+            f0 = f0_from_wave(opt, wav, wav_nsample, wav_fs, &nf0);
         }
         if (frq != NULL) {
             if (g_load_frq == 1 && f0 != NULL) {

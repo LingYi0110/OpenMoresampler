@@ -1,16 +1,16 @@
-#include "nebula.h"
+typedef struct neb_gmm {
+    int nmix;
+    int nord;
+    float *w;
+    float **mu;
+    float **sigma;
+    float *det11;
+    float **inv11;
+    float **s21s11i;
+    float *condsigma;
+    int ready;
+} neb_gmm;
 
-#include "../external/fastapprox/fastexp.h"
-#include "../external/fastapprox/fastlog.h"
-#include "../external/ciglet/ciglet.h"
-
-#include <math.h>
-#include <stdlib.h>
-#include <string.h>
-
-
-#define NEB_NBAND     36
-#define NEB_NF0       128
 #define NEB_NMIX      16
 #define NEB_NORD      6
 #define NEB_NFEAT     5
@@ -21,7 +21,7 @@
 
 
 // free one band GMM
-void neb_gmm_free(neb_gmm *g)
+static void neb_gmm_free(neb_gmm *g)
 {
     if (!g)
         return;
@@ -52,7 +52,7 @@ void neb_gmm_free(neb_gmm *g)
 }
 
 // load one band GMM from the embedded blob; LU of the 5x5 feature block
-neb_gmm *neb_gmm_load_band(int band)
+static neb_gmm *neb_gmm_load_band(int band)
 {
     if (band < 0 || band >= NEB_NBAND)
         return NULL;
@@ -122,7 +122,7 @@ static float *neb_condgmm_density(const neb_gmm *g, const float *feat,
     float *sigma = (float *)calloc((size_t)nmix, sizeof(float));
     float *logw = (float *)calloc((size_t)nmix, sizeof(float));
     float *y = (float *)calloc((size_t)(2 * g->nord), sizeof(float));
-    double normalizer = nfeat * 1.837877066409345;
+    double normalizer = nfeat * log(2.0 * M_PI);
     float maximum = -1.0e10f;
 
     for (int i = 0; i < nmix; ++i) {
@@ -219,7 +219,7 @@ static void neb_make_lmap_impl(
     }
 }
 
-void neb_make_lmap(neb_gmm **bands, float **SNR1, float **SNR2,
+static void neb_make_lmap(neb_gmm **bands, float **SNR1, float **SNR2,
                    float **IF1, float **IF2, int nfrm,
                    const float *f_axis, float **mm)
 {

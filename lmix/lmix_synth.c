@@ -313,6 +313,20 @@ static FP_TYPE *lmix_vt_to_faxis(
     return windowed;
 }
 
+// Magnitude of c / (1 - b*z^-1 - a*z^-2) on the unit circle.
+static inline FP_TYPE lmix_resonator_magnitude(
+    FP_TYPE a, double b, FP_TYPE c, double angle)
+{
+    cplx z1, z2;
+    z1.real = cos_2(-angle);
+    z1.imag = sin_2(-angle);
+    z2.real = cos_2(-2.0f * angle);
+    z2.imag = sin_2(-2.0f * angle);
+    cplx den = c_cplx(1.0f - b * z1.real, -b * z1.imag);
+    den = c_sub(den, c_mul(c_cplx(a, 0.0f), z2));
+    return c_abs(c_div(c_cplx(c, 0.0f), den));
+}
+
 // gender formant warp (g) plus ME/Mo/Mr spectral filters
 static FP_TYPE *lmix_gender_warp(
     FP_TYPE *spec, int nbin, FP_TYPE *faxis,
@@ -323,16 +337,16 @@ static FP_TYPE *lmix_gender_warp(
     FP_TYPE dst_x[5];
     src_x[0] = 0.0f;
     src_x[1] = f0_new;
-    src_x[2] = 0.8f * fhar;
+    src_x[2] = 0.8 * fhar;
     if (src_x[2] > 4000.0f)
         src_x[2] = 4000.0f;
-    src_x[3] = 0.9f * fhar;
+    src_x[3] = 0.9 * fhar;
     if (src_x[3] > 8000.0f)
         src_x[3] = 8000.0f;
     src_x[4] = fnyq;
     dst_x[0] = 0.0f;
     dst_x[1] = f0_new;
-    dst_x[2] = src_x[2] * (1.0f - 0.01f * args->g);
+    dst_x[2] = src_x[2] * (1.0 - 0.01 * args->g);
     if (src_x[3] - 1000.0f < dst_x[2])
         dst_x[2] = src_x[3] - 1000.0f;
     if (dst_x[2] < 100.0f)
@@ -347,66 +361,41 @@ static FP_TYPE *lmix_gender_warp(
 
     if (args->ME != 0.0f && nbin > 0) {
         FP_TYPE me = args->ME;
-        FP_TYPE k = me >= 0.0f ? 0.005f : 0.0025f;
+        double k = me >= 0.0f ? 0.005 : 0.0025;
         for (int i = 0; i < nbin; ++i)
             out[i] = out[i] + me * k * out[i];
     }
     if (args->Mo != 0.0f && nbin > 0) {
-        FP_TYPE two_nyq = fnyq + fnyq;
-        FP_TYPE a = exp_2(-600.0f * (FP_TYPE)M_PI / two_nyq);
-        FP_TYPE b = -2.0f * exp_2(-300.0f * (FP_TYPE)M_PI / two_nyq);
-        FP_TYPE c = 1.0f - (b - a);
-        FP_TYPE href;
-        FP_TYPE omega0 = f0_new / fnyq * (FP_TYPE)(2.0 * M_PI);
-
-        {
-            FP_TYPE e = 1.0f - ((-a) * 0.99998659f + (-0.99998641f) * b);
-            FP_TYPE d = a * 1.8702625e-7f;
-            FP_TYPE denom = e * e + d * d;
-
-            href = (FP_TYPE)sqrt((double)((e * c / denom) * (e * c / denom)
-                + (d * c / denom) * (d * c / denom)));
-        }
+        FP_TYPE fs = fnyq + fnyq;
+        FP_TYPE a = -exp(-600.0 * M_PI / fs);
+        double b = -2.0 * exp(-300.0 * M_PI / fs);
+        FP_TYPE c = 1.0f - (a + b);
+        FP_TYPE scale = 1.0f / lmix_resonator_magnitude(a, b, c, M_PI);
+        // The x87 reference response uses the unrounded coefficient.
+        // Each frequency bin uses its single-precision value.
+        volatile FP_TYPE a_bin = a;
+        double omega = f0_new / fs * (2.0 * M_PI);
         for (int i = 0; i < nbin; ++i) {
-            FP_TYPE theta = (0.5f / fnyq) * faxis[i] * (FP_TYPE)(2.0 * M_PI)
-                - omega0 + (FP_TYPE)M_PI;
-            FP_TYPE s1 = sin_2(theta);
-            FP_TYPE c1 = cos_2(theta);
-            FP_TYPE num_re = 1.0f - c1 * b - (-a) * s1;
-            FP_TYPE num_im = sin_2(theta + theta) * (-a) + c1 * b;
-            FP_TYPE denom = num_re * num_re + num_im * num_im;
-            FP_TYPE mag = (FP_TYPE)sqrt((double)((num_re * c / denom) * (num_re * c / denom)
-                + (num_im * c / denom) * (num_im * c / denom))) / href;
-            out[i] -= log_2(mag) * args->Mo * 0.003333333333333334f;
+            double theta = (0.5f / fnyq) * faxis[i] * (2.0 * M_PI) - omega + M_PI;
+            FP_TYPE mag = lmix_resonator_magnitude(a_bin, b, c, theta) * scale;
+            out[i] -= log_2(mag) * args->Mo * (1.0 / 300.0);
         }
     }
     if (args->Mr != 0.0f && nbin > 0) {
-        FP_TYPE mr = args->Mr;
-        FP_TYPE inv = 1.0f / (fnyq + fnyq);
-        FP_TYPE a = exp_2(-6283.185307179586f * inv);
-        FP_TYPE b = -2.0f * exp_2(-3141.592653589793f * inv);
-        FP_TYPE c = 1.0f - ((-a) + b);
-        FP_TYPE omega_off = inv * 20106.19298297468f;
-        FP_TYPE e = 1.0f - ((-a) * 0.99998659f + (-0.99998641f) * b);
-        FP_TYPE d = a * 1.8702625e-7f;
-        FP_TYPE denom0 = e * e + d * d;
-        FP_TYPE href = (FP_TYPE)sqrt((double)((e * c / denom0) * (e * c / denom0)
-            + (c * d / denom0) * (c * d / denom0)));
+        FP_TYPE inv_fs = 1.0f / (fnyq + fnyq);
+        FP_TYPE a = -exp(-2000.0 * M_PI * inv_fs);
+        double b = -2.0 * exp(-1000.0 * M_PI * inv_fs);
+        // Mr rounds the numerator before computing both responses.
+        volatile FP_TYPE c = 1.0f - (a + b);
+        FP_TYPE scale = 1.0f / lmix_resonator_magnitude(a, b, c, M_PI);
+        double omega = 3200.0 * (2.0 * M_PI) * inv_fs;
         for (int i = 0; i < nbin; ++i) {
-            FP_TYPE theta = (0.5f / fnyq) * faxis[i] * (FP_TYPE)(2.0 * M_PI)
-                - omega_off + (FP_TYPE)M_PI;
-            FP_TYPE s1 = sin_2(theta);
-            FP_TYPE c1 = cos_2(theta);
-            FP_TYPE num_re = 1.0f - c1 * b - (-a) * s1;
-            FP_TYPE num_im = sin_2(theta + theta) * (-a) + c1 * b;
-            FP_TYPE denom = num_re * num_re + num_im * num_im;
-            FP_TYPE mag = (FP_TYPE)sqrt((double)((num_re * c / denom) * (num_re * c / denom)
-                + (c * num_im / denom) * (c * num_im / denom))) / href;
-            FP_TYPE mr_i = mr;
-            if (mr_i <= 0.0f)
-                mr_i = mr_i * 0.09900990099009901f;
-            FP_TYPE gain = mr_i * (mag * 0.1f) + 1.0f;
-            out[i] += log_2(gain);
+            double theta = (0.5f / fnyq) * faxis[i] * (2.0 * M_PI) - omega + M_PI;
+            FP_TYPE mag = lmix_resonator_magnitude(a, b, c, theta) * scale;
+            FP_TYPE mr = args->Mr;
+            if (mr <= 0.0f)
+                mr *= 10.0 / 101.0;
+            out[i] += log_2(1.0 + mr * (mag * 0.1));
         }
     }
     return out;
@@ -486,6 +475,8 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
         for (int i = 0; i < nhar_old; ++i) {
             FP_TYPE w = lmix_loudness_weight(((FP_TYPE)i + 1.0f) * f0_old);
             loud_old += w * (amp[i] * amp[i]);
+        }
+        for (int i = 0; i < nhar_old; ++i) {
             energy_old += amp[i] * amp[i];
         }
     }
@@ -570,7 +561,7 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
     }
 
     {
-        FP_TYPE dens = log(f0_old / f0_new);
+        double dens = log(f0_old / f0_new);
 
         for (int i = 0; i < nbin; ++i)
             warped[i] += dens;
@@ -587,15 +578,15 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
         else if (fhar <= faxis[i])
             fade = 1.0f;
         else
-            fade = (faxis[i] - fhar + 2500.0f) * 0.0004f;
+            fade = (faxis[i] - fhar + 2500.0f) * 0.0004;
         FP_TYPE ratio = lf_src_f[i] / lf_dst_f[i];
         FP_TYPE lratio = log_2(ratio);
-        FP_TYPE mixed = (1.0f - 0.01f * args->Mm) * lratio;
-        FP_TYPE clamped = fade * lratio;
-        if (clamped > 0.8f)
-            clamped = 0.8f;
-        if (clamped < -0.8f)
-            clamped = -0.8f;
+        FP_TYPE mixed = (1.0 - 0.01 * args->Mm) * lratio;
+        double clamped = fade * lratio;
+        if (clamped > 0.8)
+            clamped = 0.8;
+        if (clamped < -0.8)
+            clamped = -0.8;
         if (clamped > 0.0f && mixed > clamped)
             warped[i] += mixed;
         else if (clamped <= 0.0f && clamped > mixed)
@@ -607,25 +598,17 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
     free(lf_dst_f);
 
     FP_TYPE *lip2 = llsm_liprad(har_freq, nhar_new, 1.5f, NULL);
-    FP_TYPE loud_new = 0.0f;
-    FP_TYPE energy_new = 0.0f;
-    {
-        FP_TYPE *spec_at_har = cig_interpu(
-            faxis[0], fnyq, warped, nbin, har_freq, nhar_new);
-        if (nhar_new > 0) {
-            for (int i = 0; i < nhar_new; ++i)
-                amp[i] = lf_dst[i] * lip2[i] * exp_2(spec_at_har[i]);
-            for (int i = 0; i < nhar_new; ++i) {
-                FP_TYPE w = lmix_loudness_weight(((FP_TYPE)i + 1.0f) * f0_new);
-                loud_new += w * (amp[i] * amp[i]);
-                energy_new += amp[i] * amp[i];
-            }
-        }
-        free(spec_at_har);
-        free(lip2);
-    }
+    FP_TYPE *spec_at_har = cig_interpu(
+        faxis[0], fnyq, warped, nbin, har_freq, nhar_new);
+    for (int i = 0; i < nhar_new; ++i)
+        amp[i] = lf_dst[i] * lip2[i] * exp_2(spec_at_har[i]);
 
     if (g_synthesis_loudness_preservation != 0) {
+        FP_TYPE loud_new = 0.0f;
+        for (int i = 0; i < nhar_new; ++i) {
+            FP_TYPE w = lmix_loudness_weight(((FP_TYPE)i + 1.0f) * f0_new);
+            loud_new += w * (amp[i] * amp[i]);
+        }
         FP_TYPE gain;
         if (loud_new <= 0.0f)
             gain = 2.0f;
@@ -638,18 +621,20 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
         FP_TYPE gain_log = (anchor != NULL) ? anchor->loud : log(gain);
         blob->loud = gain_log;
         for (int i = 0; i < nbin; ++i)
-            warped[i] += gain_log;
+            warped[i] += blob->loud;
         if (nhar_new > 0) {
             for (int i = 0; i < nhar_new; ++i)
                 amp[i] *= gain;
         }
     }
 
+    free(spec_at_har);
+    free(lip2);
     free(frame->vt_magn);
     frame->vt_magn = cig_interpu(
         faxis[0], fnyq, warped, nbin, vt_freq, nhar_new * stride);
 
-    energy_new = 0.0f;
+    FP_TYPE energy_new = 0.0f;
     if (nhar_new > 0) {
         for (int i = 0; i < nhar_new; ++i)
             energy_new += amp[i] * amp[i];
@@ -661,12 +646,12 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
 
     {
         FP_TYPE mb = args->Mb;
-        FP_TYPE scale;
+        double scale;
         if (mb < 0.0f)
-            scale = (mb + 100.0f) * 0.008f + 0.2000000001f;
+            scale = (mb + 100.0f) * 0.008 + 0.20000000010000002;
         else
-            scale = 0.01f * mb + 1.0000000001f;
-        FP_TYPE add = blob->energy + log(scale);
+            scale = 0.01 * mb + 1.0000000001;
+        double add = blob->energy + log(scale);
         if (nnos > 0) {
             for (int i = 0; i < nnos; ++i)
                 frame->noise->spec[i] += add;
@@ -676,11 +661,10 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
             do
                 ++idx;
             while (freqwarp[idx] < 3000.0f);
-            FP_TYPE rest = 1.0f - mb * 0.01f;
+            double rest = 1.0 - mb * 0.01;
             for (int i = 0; i < idx; ++i)
-                frame->noise->spec[i] += log_2(
-                    (FP_TYPE)i * (1.0f / (FP_TYPE)idx * (1.0f - rest))
-                    + rest + 1.0e-10f);
+                frame->noise->spec[i] += log(
+                    i * ((1.0 - rest) / idx) + rest + 1.0e-10);
         }
     }
 
@@ -695,8 +679,8 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
 
     if (args->Md != 0.0f) {
         FP_TYPE md = args->Md;
-        FP_TYPE scale = exp_2(0.025f * md);
-        FP_TYPE md01 = md * 0.01f;
+        double scale = exp(0.025 * md);
+        FP_TYPE md01 = md * 0.01;
         int nch = frame->noise->nchannel;
 
         for (int ch = 0; ch < nch; ++ch) {
@@ -712,7 +696,7 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
             for (int i = 12; i != nhar_new; ++i) {
                 FP_TYPE fade = i > 30 ? 1.0f : (FP_TYPE)(i - 12) * 0.055555556f;
                 FP_TYPE r = (FP_TYPE)rand() * 0.000030518509f - 0.5f;
-                frame->vs_har_phse[i] += r * (fade * md01 * (FP_TYPE)(2.0 * M_PI));
+                frame->vs_har_phse[i] += r * (fade * md01 * (2.0 * M_PI));
             }
         }
     }
@@ -748,9 +732,11 @@ static void lmix_grow_harmonics(lmix_frame *frame, int nhar)
  * local rather than introducing the external lerp_phase float-call boundary. */
 static inline FP_TYPE lmix_interp_phase(FP_TYPE a, FP_TYPE b, FP_TYPE t)
 {
-    return (FP_TYPE)atan2(
-        (double)sin_2(b) + ((double)sin_2(a) - sin_2(b)) * t,
-        (double)cos_2(b) + ((double)cos_2(a) - cos_2(b)) * t);
+    FP_TYPE cb = cos_2(b);
+    FP_TYPE sb = sin_2(b);
+    FP_TYPE ca = cos_2(a);
+    FP_TYPE sa = sin_2(a);
+    return atan2(sb + (sa - sb) * t, cb + (ca - cb) * t);
 }
 
 static void lmix_interp_frame(
@@ -1053,12 +1039,12 @@ lmix_data *lmix_modify_data(
     free(unit);
     free(voiced);
     free(voiced_t);
-    FP_TYPE *f0_smooth = cig_moving_avg(tmp, nfrm_out, 0.1f / out->conf.thop);
+    FP_TYPE *f0_smooth = cig_moving_avg(tmp, nfrm_out, 0.1 / out->conf.thop);
 
     FP_TYPE *noise = (FP_TYPE *)calloc((size_t)nfrm_out, sizeof(FP_TYPE));
     for (int i = 0; i < nfrm_out; ++i)
         noise[i] = randn(0.0f, 1.0f) * args->MP * 0.01;
-    FP_TYPE *noise_s = cig_moving_avg(noise, nfrm_out, 0.2f / out->conf.thop);
+    FP_TYPE *noise_s = cig_moving_avg(noise, nfrm_out, 0.2 / out->conf.thop);
 
     for (int i = 0; i < nfrm_out; ++i) {
         FP_TYPE srcf0 = out->frames[i]->f0;
@@ -1178,18 +1164,17 @@ lmix_data *lmix_modify_data(
             "modify_lmix_data: applying 'A' flag (A = %5.2f)...\n",
             args->A);
         for (int i = 0; i < nfrm_out - 1; ++i) {
-            FP_TYPE r = (FP_TYPE)pow(
+            double r = pow(
                 2.0,
                 0.00001 * args->A *
                     ((hz_to_mel(f0_note[i + 1]) -
                       hz_to_mel(f0_note[i])) *
                      (1.0 / thop_out)));
-            if (r > 1.2f)
-                r = 1.2f;
+            if (r > 1.2)
+                r = 1.2;
             if (r < 0.5f)
                 r = 0.5f;
-            FP_TYPE gain = log_2(r + 1.0e-10f);
-            gain *= 0.6931471805599453094f; // ln(r) = log2(r) * ln(2)
+            double gain = log(r + 1.0e-10);
             lmix_frame *fr = out->frames[i];
             if (fr->f0 > 0.0f) {
                 int n = fr->nhar * fr->vt_stride;
@@ -1206,8 +1191,8 @@ lmix_data *lmix_modify_data(
         log_file_printf(
             "modify_lmix_data: applying 'b' flag (b = %5.2f)...\n",
             args->b);
-        FP_TYPE scale = 0.05f * args->b + 1.0f;
-        FP_TYPE log_gain = log_2(scale + 1.0e-10f) * 0.6931471805599453094f;
+        double scale = 0.05 * args->b + 1.0;
+        FP_TYPE log_gain = log_2(scale + 1.0e-10);
         for (int i = 0; i < nfrm_out; ++i) {
             int span = sign_change_span(f0_out, nfrm_out, i);
             lmix_frame *fr = out->frames[i];
@@ -1219,8 +1204,8 @@ lmix_data *lmix_modify_data(
                     FP_TYPE g;
                     if (f0_out[i] > 0.0f)
                         g = log_2((10.0f - (FP_TYPE)span) *
-                            (args->b * 0.008333333333333333f) +
-                            1.0000000001f) * 0.6931471805599453094f;
+                            (args->b * (1.0 / 120.0)) +
+                            1.0000000001);
                     else
                         g = log_gain;
                     for (int j = 0; j < fr->noise->nnos; ++j)
@@ -1267,12 +1252,12 @@ lmix_data *lmix_modify_data(
         FP_TYPE x_hz[7] = {
             0.0f, 400.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 192000.0f
         };
-        FP_TYPE y_db[7] = {
-            0.0f, -5.0f, -2.5f, -0.5f, 0.0f, 0.0f, 0.0f
+        FP_TYPE y_log[7] = {
+            -5.0f, -2.5f, -0.5f, 0.0f, 0.0f, 0.0f, 0.0f
         };
-        FP_TYPE *tilt = cig_interp(x_hz, y_db, 7, faxis, nbin);
+        FP_TYPE *tilt = cig_interp(x_hz, y_log, 7, faxis, nbin);
         for (int i = 0; i < nbin; ++i)
-            tilt[i] = exp_2(tilt[i]);
+            tilt[i] = exp(tilt[i]);
 
         for (int i = 0; i < nfrm_out; ++i) {
             lmix_frame *fr = out->frames[i];
@@ -1294,9 +1279,8 @@ lmix_data *lmix_modify_data(
                         break;
                     FP_TYPE v = fr->noise->spec[k];
                     if (freqwarp[k] < 400.0f)
-                        v -= 0.05f * args->MC;
-                    FP_TYPE floorv = log_2(env[k] * args->MC * 0.005f) *
-                        0.6931471805599453094f;
+                        v -= 0.05 * args->MC;
+                    FP_TYPE floorv = log(env[k] * args->MC * 0.005);
                     if (v < floorv)
                         v = floorv;
                     fr->noise->spec[k] = v;
@@ -1311,12 +1295,12 @@ lmix_data *lmix_modify_data(
     }
 
     if (args->MG != 0.0f) {
-        FP_TYPE v = args->MG * 0.01f;
+        FP_TYPE v = args->MG * 0.01;
         for (int i = 0; i < nfrm_out; ++i)
             out->frames[i]->growl = v;
     }
     if (args->MD != 0.0f) {
-        FP_TYPE v = args->MD * 0.01f;
+        FP_TYPE v = args->MD * 0.01;
         for (int i = 0; i < nfrm_out; ++i)
             out->frames[i]->distortion = v;
     }
@@ -1411,11 +1395,11 @@ void lmix_scale_volume(lmix_data *lmix, float scale)
     int nfrm = lmix->conf.nfrm;
     if (nfrm <= 0)
         return;
-    FP_TYPE g = log_2(scale + 1.0e-10f);
+    double g = log(scale + 1.0e-10);
     for (int i = 0; i < nfrm; ++i) {
         lmix_frame *fr = lmix->frames[i];
         if (g_synthesis_utau_style_normalization == 1) {
-            FP_TYPE ng;
+            double ng;
             if (fr->f0 <= 0.0f) {
                 ng = 1.0000001e-10f;
             } else {
@@ -1536,7 +1520,7 @@ void lmix_normalize_data(lmix_data *lmix, float scale, float P)
         log_file_printf("normalize_lmix_data: normalizing...\n");
         if (peak >= 1.0e-10f)
             lmix_scale_volume(
-                lmix, (scale / peak - 1.0f) * (0.01f * P) + 1.0f);
+                lmix, (scale / peak - 1.0) * (0.01 * P) + 1.0);
     }
 }
 
@@ -1583,19 +1567,19 @@ static FP_TYPE *lmix_ola_band(
 
         int jitter;
         if (depth > 0.2f) {
-            jitter = (int)(((double)rand() * 0.000030518509
-                + cos((double)i * 1.047197551196598) - 0.5)
+            jitter = (int)(((double)rand() * 0.000030518509f
+                + cos((double)i * (M_PI / 3.0)) - 0.5)
                 * (double)half * (0.03 * (double)fr->growl));
         } else {
             jitter = 0;
         }
 
-        FP_TYPE pulsed = depth * cycle[i % 6];
-        FP_TYPE g0 = (((FP_TYPE)rand() * 0.000030518509f - 0.5f) * 0.3f + pulsed)
+        double pulsed = (double)depth * cycle[i % 6];
+        FP_TYPE g0 = (((FP_TYPE)rand() * 0.000030518509f - 0.5f) * 0.3 + pulsed)
             * (1.5f * fr->growl) + 1.0f;
-        FP_TYPE sign = (i & 1) != 0 ? -1.5f : 0.5f;
+        double sign = (i & 1) != 0 ? -1.5f : 0.5f;
         FP_TYPE gain = ((FP_TYPE)rand() * 0.000030518509f + sign)
-            * (depth * 1.5f * fr->distortion) + g0;
+            * (depth * 1.5 * fr->distortion) + g0;
 
         int t0 = center - half;
         int t1 = winlen - half + center;

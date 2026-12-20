@@ -16,10 +16,25 @@
 #define NEB_NBAND 36
 #define NEB_NF0   128
 
+#include "nebula_model.inc"
+
+nebula_options nebula_init(float thop)
+{
+    nebula_options opt = {
+        .fmin = 40.0f, .fmax = 1000.0f, .thop = thop,
+        .use_peak_likelihood = 1, .skip_voicing = 0,
+        .dither_level = 0.1f, .voicing_time_const = 0.2f,
+        .viterbi_sigma = 2.0f, .lmap_smooth = 1.5f,
+        .voicing_mu = 0.0f, .voicing_var = 0.0f,
+        .n_pass = 3, .nhar = 10, .kalman_win = 10
+    };
+    return opt;
+}
+
 // clamped 20*log10 via fast-log
 static inline float neb_fast_mag2db(float x)
 {
-    float e = x < 1.0e-10f ? 1.0e-10f : x;
+    float e = max(x, 1.0e-10);
     return fastlog(e) * 8.685889988860346;
 }
 
@@ -43,17 +58,17 @@ static int neb_vit_fntran(void *ctx, int t)
 {
     neb_vit_ctx *c = (neb_vit_ctx *)ctx;
     (void)t;
-    return (int)(5.0 * c->sigma);
+    return (int)(5.0f * c->sigma);
 }
 
 // 2-state voicing transitions
 static float neb_voice_ftran(void *ctx, int ds, int t)
 {
-    float *p = (float *)ctx;
+    double p = *(float *)ctx;
     (void)t;
     if (ds == 0)
-        return 1.0f - *p;
-    return *p;
+        return 1.0 - p;
+    return p;
 }
 
 static int neb_voice_fntran(void *ctx, int t)
@@ -65,48 +80,35 @@ static int neb_voice_fntran(void *ctx, int t)
 
 
 // voiced/unvoiced posterior from peak log-likelihood
-float *nebula_voicing_posterior(
-    int Count,
-    int use_uv_offset,
-    const float *x,    // per-frame peak loglik
-    float mu,
-    float var,
-    float *out_logZ)
+static float *nebula_voicing_posterior(int use_uv_offset, const float *x,
+                                       int Count, float mu, float var, float *out_logZ)
 {
     float *result = (float *)calloc((size_t)Count, sizeof(float));
-    if (out_logZ)
-        *out_logZ = 0.0f;
-    if (Count <= 0)
-        return result;
-
+    *out_logZ = 0.0f;
     float inv_s = 1.0 / sqrt(6.283185307179586 * var);
-    float half_inv = -0.5f / var;
-    float logsum = 0.0f;
 
-    if (use_uv_offset != 0) {
+    if (!use_uv_offset) {
         for (int i = 0; i < Count; i++) {
             float d = x[i] - mu;
-            float v_pdf = fastexp(d * d * half_inv) * inv_s;
-            float du = x[i] + 4.7800002f;
-            float u_pdf = fastexp(du * du * -25.00000055879356f) *
-                          2.8209479f;
-            float den = v_pdf + u_pdf;
-            result[i] = v_pdf / den;
-            logsum += fastlog(den);
-        }
-    } else {
-        for (int i = 0; i < Count; i++) {
-            float d = x[i] - mu;
-            float v_pdf = fastexp(d * d * half_inv) * inv_s;
+            float v_pdf = fastexp(-0.5 * d * d / var) * inv_s;
             float u_pdf = fastpow2(x[i] * -147.21378f) *
                            102.04082f;
             float den = v_pdf + u_pdf;
             result[i] = v_pdf / den;
-            logsum += fastlog(den);
+            *out_logZ += fastlog(den);
+        }
+    } else {
+        for (int i = 0; i < Count; i++) {
+            float d = x[i] - mu;
+            float v_pdf = fastexp(-0.5 * d * d / var) * inv_s;
+            float du = x[i] + 4.78f;
+            float u_pdf = fastexp(-0.5 * du * du / 0.02f) *
+                          2.8209479f;
+            float den = v_pdf + u_pdf;
+            result[i] = v_pdf / den;
+            *out_logZ += fastlog(den);
         }
     }
-    if (out_logZ)
-        *out_logZ = logsum;
     return result;
 }
 
@@ -126,95 +128,91 @@ static float neb_logadd(float a, float b)
 static void nebula_voicing_em(const float *obs, int Count, int use_uv_offset,
                               float *mu, float *var, float *pchange)
 {
-    if (!obs)
+    if (Count <= 0)
         return;
-    float *alpha_v = (float *)calloc((size_t)(Count > 0 ? Count : 0), sizeof(*alpha_v));
-    float *alpha_u = (float *)calloc((size_t)(Count > 0 ? Count : 0), sizeof(*alpha_u));
-    float *beta_v = (float *)calloc((size_t)(Count > 0 ? Count : 0), sizeof(*beta_v));
-    float *beta_u = (float *)calloc((size_t)(Count > 0 ? Count : 0), sizeof(*beta_u));
-    if (!alpha_v || !alpha_u || !beta_v || !beta_u) {
-        free(alpha_v); free(alpha_u); free(beta_v); free(beta_u);
-        return;
-    }
 
     for (int iter = 0; iter < 5; ++iter) {
-        float unused_logz = 0.0f;
+        float loglik = 0.0f;
         float *emission = nebula_voicing_posterior(
-            Count, use_uv_offset, obs, *mu, *var, &unused_logz);
-        float lstay = neb_logp(1.0f - *pchange);
+            use_uv_offset, obs, Count, *mu, *var, &loglik);
+        float *alpha_v = (float *)calloc(2 * (size_t)Count, sizeof(float));
+        float *alpha_u = alpha_v + Count;
+        alpha_v[0] = neb_logp(emission[0]);
+        alpha_u[0] = neb_logp(1.0f - emission[0]);
         float lchange = neb_logp(*pchange);
-        float sw = 0.0f;
-        float swx = 0.0f;
-        float swx2 = 0.0f;
-        float schange = 0.0f;
+        float lstay = neb_logp(1.0f - *pchange);
+        for (int t = 1; t < Count; ++t) {
+            float lv = neb_logp(emission[t]);
+            float lu = neb_logp(1.0f - emission[t]);
+            alpha_v[t] = lv + neb_logadd(alpha_v[t - 1] + lstay,
+                                         alpha_u[t - 1] + lchange);
+            alpha_u[t] = lu + neb_logadd(alpha_u[t - 1] + lstay,
+                                         alpha_v[t - 1] + lchange);
+        }
 
-        if (!emission)
-            break;
-        if (Count > 0) {
-            alpha_v[0] = neb_logp(emission[0]);
-            alpha_u[0] = neb_logp(1.0f - emission[0]);
+        float *beta_v = (float *)calloc(2 * (size_t)Count, sizeof(float));
+        float *beta_u = beta_v + Count;
+        for (int t = Count - 2; t >= 0; --t) {
+            float lv = neb_logp(emission[t + 1]);
+            float lu = neb_logp(1.0f - emission[t + 1]);
+            beta_v[t] = neb_logadd(lstay + lv + beta_v[t + 1],
+                                    lchange + lu + beta_u[t + 1]);
+            beta_u[t] = neb_logadd(lchange + lv + beta_v[t + 1],
+                                    lstay + lu + beta_u[t + 1]);
         }
-        if (Count > 1) {
-            for (int t = 1; t < Count; ++t) {
-                float lv = neb_logp(emission[t]);
-                float lu = neb_logp(1.0f - emission[t]);
-                alpha_v[t] = lv + neb_logadd(alpha_v[t - 1] + lstay,
-                                             alpha_u[t - 1] + lchange);
-                alpha_u[t] = lu + neb_logadd(alpha_u[t - 1] + lstay,
-                                             alpha_v[t - 1] + lchange);
-            }
-            beta_v[Count - 1] = 0.0f;
-            beta_u[Count - 1] = 0.0f;
-            for (int t = Count - 2; t >= 0; --t) {
-                float lv = neb_logp(emission[t + 1]);
-                float lu = neb_logp(1.0f - emission[t + 1]);
-                beta_v[t] = neb_logadd(lstay + lv + beta_v[t + 1],
-                                        lchange + lu + beta_u[t + 1]);
-                beta_u[t] = neb_logadd(lchange + lv + beta_v[t + 1],
-                                        lstay + lu + beta_u[t + 1]);
-            }
-            float logz = neb_logadd(alpha_v[Count - 1], alpha_u[Count - 1]);
-            for (int t = 1; t < Count; ++t) {
-                float lv = neb_logp(emission[t]);
-                float lu = neb_logp(1.0f - emission[t]);
-                float g = fastexp(alpha_v[t] + beta_v[t] - logz);
-                sw += g;
-                swx += g * obs[t];
-                swx2 += g * obs[t] * obs[t];
-                schange += fastexp(alpha_v[t - 1] + lchange + lu
-                                        + beta_u[t] - logz);
-                schange += fastexp(alpha_u[t - 1] + lchange + lv
-                                        + beta_v[t] - logz);
-            }
-            *pchange = schange / sw;
-            *mu = swx / sw;
-            *var = swx2 / sw - *mu * *mu;
+
+        float *gamma = (float *)calloc((size_t)Count, sizeof(float));
+        float logz = neb_logadd(alpha_v[Count - 1], alpha_u[Count - 1]);
+        for (int t = 0; t < Count; ++t) {
+            float g = alpha_v[t] + beta_v[t] - logz;
+            gamma[t] = fastexp(min(g, 0.0f));
         }
+
+        // Joint probabilities for consecutive voiced and unvoiced states.
+        float *vv = (float *)calloc(4 * (size_t)Count, sizeof(float));
+        float *vu = vv + Count;
+        float *uv = vu + Count;
+        float *uu = uv + Count;
+        for (int t = 1; t < Count; ++t) {
+            float lv = neb_logp(emission[t]);
+            float lu = neb_logp(1.0f - emission[t]);
+            vv[t] = fastexp(alpha_v[t - 1] + lstay + lv + beta_v[t] - logz);
+            vu[t] = fastexp(alpha_v[t - 1] + lchange + lu + beta_u[t] - logz);
+            uv[t] = fastexp(alpha_u[t - 1] + lchange + lv + beta_v[t] - logz);
+            uu[t] = fastexp(alpha_u[t - 1] + lstay + lu + beta_u[t] - logz);
+        }
+
+        float sw = 0.0f, swx = 0.0f, swx2 = 0.0f, schange = 0.0f;
+        for (int t = 1; t < Count; ++t) {
+            sw += gamma[t];
+            swx += gamma[t] * obs[t];
+            swx2 += gamma[t] * obs[t] * obs[t];
+            schange += vu[t] + uv[t];
+        }
+        *pchange = schange / sw;
+        *mu = swx / sw;
+        *var = swx2 / sw - *mu * *mu;
         free(emission);
+        free(alpha_v);
+        free(beta_v);
+        free(gamma);
+        free(vv);
     }
-
-    free(alpha_v); free(alpha_u); free(beta_v); free(beta_u);
 }
 
 // per-frame likelihood energy for unvoiced observations
 static float *nebula_likelihood_energy(float **mm, int Count)
 {
     float *out = (float *)calloc((size_t)Count, sizeof(float));
-    if (Count <= 0)
-        return out;
     for (int t = 0; t < Count; t++) {
-        float *row = mm[t];
-        float s = 0.0f;
         for (int k = 0; k < NEB_NF0; k++) {
-            float L = row[k];
+            float L = mm[t][k];
             if (L > -20.0f)
-                s -= L * fastexp(L);
+                out[t] -= L * fastexp(L);
         }
-        float v = 4.8520303f - s;
-        if (v < 1.0e-10f)
-            v = 1.0e-10f;
-        out[t] = v;
     }
+    for (int t = 0; t < Count; t++)
+        out[t] = max(4.8520303f - out[t], 1.0e-10);
     return out;
 }
 
@@ -226,42 +224,27 @@ void nebula_result_free(nebula_result *r)
     free(r->f0);
     free(r->aux);
     free(r->f_axis);
-    if (r->nfrm != 0) {
-        for (int i = 0; i < r->nfrm; i++)
-            free(r->lmap_rows[i]);
-    }
-    free(r->lmap_rows);
+    const int count = r->nfrm;
+    float **rows = r->lmap_rows;
+    for (int i = 0; i != count; ++i)
+        free(rows[i]);
+    free(rows);
     free(r);
 }
 
 // resample, preprocess, IF/SNR, GMM likelihood, Viterbi, refine F0
 nebula_result *nebula_est(
-    float fmin, float fmax,
-    float thop,
-    int use_peak_likelihood,
-    int skip_voicing,
-    float dither_level,
-    float voicing_time_const,
-    float viterbi_sigma,
-    float lmap_smooth,
-    float voicing_mu,
-    float voicing_var,
-    int unused12, int unused13, int unused14,
-    float *wave, int nx_in,
+    nebula_options opt, float *wave, int nx_in,
     float fs)
 {
-    (void)unused12;
-    (void)unused13;
-    (void)unused14;
-
     int nx = nx_in;
     float ratio = NEB_FS / fs;
     int nrs = nx;
     float *rs = cig_rresample(wave, nx, ratio, &nrs);
     nx = nrs;
-    int Count = (int)(nx * 0.00012500001f / thop);
+    int Count = (int)(nx * 0.00012500001f / opt.thop);
 
-    float v20 = cos(fmin * 0.00025000001 * M_PI);
+    float v20 = cos(opt.fmin * (2.0f / NEB_FS) * M_PI);
     float b1[2];
     b1[0] = 1.0f;
     b1[1] = -1.0f;
@@ -298,7 +281,7 @@ nebula_result *nebula_est(
         for (int i = 1; i < nx; i++)
             if (rms[i] > peak)
                 peak = rms[i];
-        float th = peak * dither_level;
+        float th = peak * opt.dither_level;
         for (int i = 0; i < nx; i++) {
             if (th > rms[i]) {
                 x[i] = nebula_normal() * (th - rms[i]) + x[i];
@@ -313,7 +296,7 @@ nebula_result *nebula_est(
 
     int *naxis = (int *)calloc((size_t)Count, sizeof(int));
     for (int j = 0; j < Count; j++)
-        naxis[j] = (int)(j * (thop * 8000.0));
+        naxis[j] = (int)(j * (opt.thop * 8000.0));
 
     float *fc = (float *)malloc(NEB_NBAND * sizeof(float));
     for (int k = 0; k < NEB_NBAND; k++)
@@ -382,10 +365,10 @@ nebula_result *nebula_est(
         free(IF2);
     }
 
-    if (lmap_smooth > 0.0f) {
+    if (opt.lmap_smooth > 0.0f) {
         float *col = (float *)calloc((size_t)Count, sizeof(float));
         for (int k = 0; k < NEB_NF0; k++) {
-            float halford = lmap_smooth / f_axis[k] * (2.0f / thop);
+            float halford = opt.lmap_smooth / f_axis[k] * (2.0f / opt.thop);
             int w = (int)halford;
             for (int t = 0; t < Count; t++)
                 col[t] = fastexp(mm[t][k]);
@@ -401,15 +384,15 @@ nebula_result *nebula_est(
 
     int i1 = 0;
     for (i1 = 0; i1 != NEB_NF0; ++i1)
-        if (fmin <= f_axis[i1])
+        if (opt.fmin <= f_axis[i1])
             break;
     int i2 = 0;
     for (i2 = 0; i2 != NEB_NF0; ++i2)
-        if (fmax <= f_axis[i2])
+        if (opt.fmax <= f_axis[i2])
             break;
     int nstate = i2 - i1;
 
-    float blockb = viterbi_sigma / (log10(fmax) - log10(fmin)) * (thop * 128.0f);
+    float blockb = opt.viterbi_sigma / (log10(opt.fmax) - log10(opt.fmin)) * (opt.thop * 128.0f);
     float *ptrans = (float *)calloc(NEB_NF0, sizeof(float));
     {
         double gauss_n = 0.3989422804014327 / blockb;
@@ -465,10 +448,10 @@ nebula_result *nebula_est(
                     + f_axis[i0];
     }
 
-    if (skip_voicing == 0) {
-        const int peak_lik = use_peak_likelihood != 0;
+    if (opt.skip_voicing == 0) {
+        const int peak_lik = opt.use_peak_likelihood != 0;
         float *voice_obs;
-        float pchange = thop / voicing_time_const;
+        float pchange = opt.thop / opt.voicing_time_const;
         float mu = peak_lik ? -2.0f : 1.0f;
         float var = 1.0f;
         float final_logz = 0.0f;
@@ -487,10 +470,9 @@ nebula_result *nebula_est(
 
         nebula_voicing_em(voice_obs, Count, peak_lik,
                           &mu, &var, &pchange);
-        float final_mu = voicing_mu == 0.0f ? mu : voicing_mu;
-        float final_var = voicing_var == 0.0f ? var : voicing_var;
-        float *post = nebula_voicing_posterior(Count, peak_lik,
-                                         voice_obs, final_mu, final_var,
+        float final_mu = opt.voicing_mu == 0.0f ? mu : opt.voicing_mu;
+        float final_var = opt.voicing_var == 0.0f ? var : opt.voicing_var;
+        float *post = nebula_voicing_posterior(peak_lik, voice_obs, Count, final_mu, final_var,
                                          &final_logz);
         gvps_obsrv *voice_vit = gvps_obsrv_create_full(Count, 2);
         int *voice_path = (int *)malloc((size_t)Count * sizeof(*voice_path));
@@ -603,33 +585,11 @@ static void gapfill_smooth(float *f0, int nf0)
 
 // optional Kalman / harmonic refinement of an F0 contour
 float *biased_f0_estimation(
-    float fmin, float fmax,
-    float thop,
-    int use_peak_likelihood,
-    int skip_voicing,
-    float dither_level,
-    float voicing_time_const,
-    float viterbi_sigma,
-    float lmap_smooth,
-    float voicing_mu,
-    float voicing_var,
-    int n_pass, int nhar, int kalman_win,
-    float *wave, int nx,
+    nebula_options opt, float *wave, int nx,
     float fs,
     float *f0_in, int nf0)
 {
-    float hop = thop;
-
-    (void)fmin;
-    (void)fmax;
-    (void)use_peak_likelihood;
-    (void)skip_voicing;
-    (void)dither_level;
-    (void)voicing_time_const;
-    (void)viterbi_sigma;
-    (void)lmap_smooth;
-    (void)voicing_mu;
-    (void)voicing_var;
+    float hop = opt.thop;
 
     if (nf0 <= 0)
         return (float *)calloc(1, sizeof(float));
@@ -656,8 +616,8 @@ float *biased_f0_estimation(
 
     gapfill_smooth(f0, nf0);
 
-    for (int pass = 0; pass < n_pass; pass++) {
-        int decf = (int)roundf(64.0f / (float)nhar);
+    for (int pass = 0; pass < opt.n_pass; pass++) {
+        int decf = (int)roundf(64.0f / (float)opt.nhar);
         float *blk;
         float *phase;
         int ncyc = 0;
@@ -809,11 +769,11 @@ float *biased_f0_estimation(
         for (int k = 0; k < nf0; k++)
             wf0[k] = (int)roundf(samp2phase[k] * (1.0f / (float)decf));
 
-        float *hidx = (float *)malloc((size_t)nhar * sizeof(float));
-        float *bw = (float *)malloc((size_t)nhar * sizeof(float));
-        for (int h = 0; h < nhar; h++) {
-            float top = (float)nhar * dec_bw;
-            hidx[h] = (float)h * ((top - dec_bw) / (float)(nhar - 1))
+        float *hidx = (float *)malloc((size_t)opt.nhar * sizeof(float));
+        float *bw = (float *)malloc((size_t)opt.nhar * sizeof(float));
+        for (int h = 0; h < opt.nhar; h++) {
+            float top = (float)opt.nhar * dec_bw;
+            hidx[h] = (float)h * ((top - dec_bw) / (float)(opt.nhar - 1))
                       + dec_bw;
             bw[h] = dec_bw;
         }
@@ -821,21 +781,21 @@ float *biased_f0_estimation(
         float **ha = (float **)calloc((size_t)nf0, sizeof(float *));
         float **period_out = (float **)calloc((size_t)nf0, sizeof(float *));
         for (int f = 0; f < nf0; f++) {
-            ha[f] = (float *)calloc((size_t)nhar, sizeof(float));
-            period_out[f] = (float *)calloc((size_t)nhar, sizeof(float));
+            ha[f] = (float *)calloc((size_t)opt.nhar, sizeof(float));
+            period_out[f] = (float *)calloc((size_t)opt.nhar, sizeof(float));
         }
 
         // SNR into ha, IF into period_out on the decimated wave (nuttall83)
-        estimate_ifsnr(dec, v95, wf0, nf0, hidx, bw, nhar,
+        estimate_ifsnr(dec, v95, wf0, nf0, hidx, bw, opt.nhar,
                        "nuttall83", "nuttall83",
                        ha, period_out, NULL, NULL);
 
         float **hf = (float **)calloc((size_t)nf0, sizeof(float *));
         for (int f = 0; f < nf0; f++)
-            hf[f] = (float *)calloc((size_t)nhar, sizeof(float));
+            hf[f] = (float *)calloc((size_t)opt.nhar, sizeof(float));
 
         for (int f = 0; f < nf0; f++) {
-            for (int h = 0; h < nhar; h++) {
+            for (int h = 0; h < opt.nhar; h++) {
                 double mag = ha[f][h];
                 if (mag < 1.0e-10)
                     mag = 1.0e-10;
@@ -860,7 +820,7 @@ float *biased_f0_estimation(
             }
         }
         for (int f = 0; f < nf0; f++)
-            for (int h = 0; h < nhar; h++)
+            for (int h = 0; h < opt.nhar; h++)
                 period_out[f][h] /= ((float)h + 1.0f) * dec_bw;
 
         // inverse-variance fuse; conf copied into ha, weights into hf
@@ -869,19 +829,19 @@ float *biased_f0_estimation(
         for (int f = 0; f < nf0; f++) {
             float wsum = 0.0f;
             float acc = 0.0f, vacc = 0.0f;
-            for (int h = 0; h < nhar; h++)
+            for (int h = 0; h < opt.nhar; h++)
                 ha[f][h] = hf[f][h];
-            for (int h = 0; h < nhar; h++) {
+            for (int h = 0; h < opt.nhar; h++) {
                 float conf = ha[f][h];
                 float w = 0.5f / conf;
                 hf[f][h] = w;
                 wsum += w;
             }
             if (wsum > 0.0f) {
-                for (int h = 0; h < nhar; h++)
+                for (int h = 0; h < opt.nhar; h++)
                     hf[f][h] /= wsum;
             }
-            for (int h = 0; h < nhar; h++) {
+            for (int h = 0; h < opt.nhar; h++) {
                 float w = hf[f][h];
                 float conf = ha[f][h];
                 acc += period_out[f][h] * w;
@@ -909,7 +869,7 @@ float *biased_f0_estimation(
 
         float *R;
         {
-            float half = (float)kalman_win; // may be 0
+            float half = (float)opt.kalman_win; // may be 0
             float *dev = cig_moving_avg(fused, nf0, half);
             for (int k = 0; k < nf0; k++) {
                 float d = fused[k] - dev[k];

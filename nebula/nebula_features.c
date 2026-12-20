@@ -11,17 +11,17 @@
 // IF/SNR: heterodyne each band, two centred complex FIRs, residual power, interpolate
 static void get_wcoef(const char *name, float a[4])
 {
-    if (strcmp(name, "nuttall83") == 0) {
+    if (strcmp("nuttall83", name) == 0) {
         a[0] = 0.338946f; a[1] = 0.481973f; a[2] = 0.161054f; a[3] = 0.018027f;
-    } else if (strcmp(name, "nuttall98") == 0) {
+    } else if (strcmp("nuttall98", name) == 0) {
         a[0] = 0.3635819f; a[1] = 0.4891775f; a[2] = 0.1365995f; a[3] = 0.0106411f;
-    } else if (strcmp(name, "hanning") == 0) {
+    } else if (strcmp("hanning", name) == 0) {
         a[0] = 0.5f; a[1] = 0.5f; a[2] = 0.0f; a[3] = 0.0f;
-    } else if (strcmp(name, "hamming") == 0) {
+    } else if (strcmp("hamming", name) == 0) {
         a[0] = 0.54f; a[1] = 0.46f; a[2] = 0.0f; a[3] = 0.0f;
-    } else if (strcmp(name, "blackman") == 0) {
+    } else if (strcmp("blackman", name) == 0) {
         a[0] = 0.42f; a[1] = 0.5f; a[2] = 0.08f; a[3] = 0.0f;
-    } else if (strcmp(name, "blackman-harris") == 0) {
+    } else if (strcmp("blackman-harris", name) == 0) {
         a[0] = 0.4243801f; a[1] = 0.4973406f; a[2] = 0.0782793f; a[3] = 0.0f;
     } else {
         a[0] = 1.0f; a[1] = 0.0f; a[2] = 0.0f; a[3] = 0.0f;
@@ -99,35 +99,26 @@ fftconv_complex(const float *xr, const float *xi, int nx,
     float *kim;
     float *hre;
     float *him;
-    const float *sxr = xr;
-    const float *sxi = xi;
     int outlen;
     int offset;
-    int remain;
     int b;
     int i;
 
-    if (nblock == 0) {
-        plan->re = bre;
-        bim = (float **)calloc((size_t)0, sizeof(float *));
-    } else {
-        for (unsigned int j = 0; j != (unsigned int)nblock; ++j)
-            bre[j] = (float *)calloc((size_t)nfft, sizeof(float));
-        plan->re = bre;
-        bim = (float **)calloc((size_t)nblock, sizeof(float *));
-        for (unsigned int j = 0; j != (unsigned int)nblock; ++j)
-            bim[j] = (float *)calloc((size_t)nfft, sizeof(float));
-    }
+    for (b = 0; b < nblock; b++)
+        bre[b] = (float *)calloc((size_t)nfft, sizeof(float));
+    plan->re = bre;
+    bim = (float **)calloc((size_t)nblock, sizeof(float *));
+    for (b = 0; b < nblock; b++)
+        bim[b] = (float *)calloc((size_t)nfft, sizeof(float));
     plan->im = bim;
     work = (float *)malloc((size_t)(8 * nfft) * sizeof(float));
     if (nblock > 0) {
         offset = 0;
-        remain = nx;
         for (b = 0; b != nblock; ++b) {
             int take;
             for (i = 0; i < step && i + offset < nx; ++i) {
-                bre[b][i] = sxr[i];
-                bim[b][i] = xi != NULL ? sxi[i] : 0.0f;
+                bre[b][i] = xr[offset + i];
+                bim[b][i] = xi != NULL ? xi[offset + i] : 0.0f;
             }
             take = i;
             float *pbr = bre[b];
@@ -138,9 +129,6 @@ fftconv_complex(const float *xr, const float *xi, int nx,
             }
             cig_fft(pbr, pbi, pbr, pbi, nfft, work, -1.0f);
             offset += step;
-            remain -= step;
-            sxr += step;
-            sxi += step;
         }
     }
     free(work);
@@ -164,37 +152,23 @@ fftconv_complex(const float *xr, const float *xi, int nx,
     if (nblock > 0) {
         int idx = 0;
         int limit = nfft;
-        float *srcr = hre;
-        float *srci = him;
         for (b = 0; b != nblock; ++b) {
             float *pbr = bre[b];
             float *pbi = bim[b];
-            if (nfft != 0) {
-                for (i = 0; i != nfft; ++i) {
-                    hre[i] = pbr[i] * kre[i] - pbi[i] * kim[i];
-                    him[i] = kim[i] * pbr[i] + kre[i] * pbi[i];
+            for (i = 0; i < nfft; ++i) {
+                hre[i] = pbr[i] * kre[i] - pbi[i] * kim[i];
+                him[i] = kim[i] * pbr[i] + kre[i] * pbi[i];
+            }
+            cig_fft(hre, him, hre, him, nfft, work, 1.0f);
+            for (i = idx; i < limit; ++i) {
+                if (i < outlen) {
+                    yr[i] += hre[i - idx];
+                    if (yi)
+                        yi[i] += him[i - idx];
                 }
-                cig_fft(hre, him, hre, him, nfft, work, 1.0f);
-                if (yi != NULL) {
-                    for (i = idx; i != limit; ++i) {
-                        if (outlen > i) {
-                            yr[i] += srcr[i];
-                            yi[i] += srci[i];
-                        }
-                    }
-                } else {
-                    for (i = idx; i != limit; ++i) {
-                        if (outlen > i)
-                            yr[i] += srcr[i];
-                    }
-                }
-            } else {
-                cig_fft(hre, him, hre, him, 0, work, 1.0f);
             }
             limit += step;
             idx += step;
-            srcr -= step;
-            srci -= step;
         }
         nblock = plan->nblock;
     }
@@ -203,14 +177,10 @@ fftconv_complex(const float *xr, const float *xi, int nx,
     free(hre);
     free(him);
     free(work);
-    if (nblock != 0) {
-        for (i = 0; i != nblock; ++i)
-            free(plan->re[i]);
-        b = 0;
-        do {
-            free(plan->im[b++]);
-        } while (b != i);
-    }
+    for (b = 0; b < nblock; ++b)
+        free(plan->re[b]);
+    for (b = 0; b < nblock; ++b)
+        free(plan->im[b]);
     free(plan->re);
     free(plan->im);
     free(plan);
@@ -223,14 +193,13 @@ fftconv_complex(const float *xr, const float *xi, int nx,
 static void x2as_decimated(float *yr, float *yi, int nwork,
                            const float *h, const float *hs, int nh)
 {
-    int nh2 = nh / 2;
     float *mag = (float *)malloc((size_t)(4 * nwork));
     float *y2r, *y2i, *pw;
     int i;
 
-    for (i = 0; i != nwork; ++i)
+    for (i = 0; i < nwork; ++i)
         mag[i] = neb_cabs(yr[i], yi[i]);
-    for (i = 0; i != nwork; ++i) {
+    for (i = 0; i < nwork; ++i) {
         yr[i] = yr[i] / (mag[i] + 1.0e-10);
         yi[i] = yi[i] / (mag[i] + 1.0e-10);
     }
@@ -240,10 +209,11 @@ static void x2as_decimated(float *yr, float *yi, int nwork,
     y2i = (float *)calloc((size_t)(nh + nwork), sizeof(*y2i));
     fftconv_complex(yr, yi, nwork, h, nh, y2r, y2i);
 
+    int nh2 = nh / 2;
     pw = (float *)malloc((size_t)(4 * nwork));
-    for (i = 0; i != nwork; ++i)
+    for (i = 0; i < nwork; ++i)
         pw[i] = neb_cabs(y2r[nh2 + i], y2i[nh2 + i]);
-    for (i = 0; i != nwork; ++i) {
+    for (i = 0; i < nwork; ++i) {
         float pr = y2r[nh2 + i] / (pw[i] + 1.0e-10);
         float pi = y2i[nh2 + i] / (pw[i] + 1.0e-10);
         y2r[nh2 + i] = pr;

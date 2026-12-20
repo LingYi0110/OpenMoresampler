@@ -84,10 +84,10 @@ FP_TYPE midi_to_hz(int midi)
                      440.0);
 }
 
-// Convert frequency in Hz to the Mel scale.
+// Pitch in cents, with A3 at 5700.
 FP_TYPE hz_to_mel(FP_TYPE hz)
 {
-    return (FP_TYPE)(log_2(0.004545454545454545 * hz) * 1731.234049066752
+    return (FP_TYPE)(log(0.004545454545454545 * hz) * 1731.234049066752
                      + 5700.0);
 }
 
