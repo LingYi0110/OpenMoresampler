@@ -33,8 +33,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "ciglet.h"
 
+
 // fftsg
-void cdft(int n, int isgn, FP_TYPE* a);
 void rdft(int n, int isgn, FP_TYPE* a);
 
 // fast median
@@ -1295,7 +1295,7 @@ filterbank* cig_create_plp_filterbank(int nf, FP_TYPE fnyq, int nchannel) {
 }
 
 filterbank* cig_create_melfreq_filterbank(int nf, FP_TYPE fnyq, int nchannel,
-  FP_TYPE min_freq, FP_TYPE max_freq, FP_TYPE scale, FP_TYPE min_width) {
+  FP_TYPE min_freq, FP_TYPE max_freq, FP_TYPE scale) {
   filterbank* ret = cig_create_empty_filterbank(nf, fnyq, nchannel);
   
   FP_TYPE* freqs = melspace(min_freq, max_freq, nchannel);
@@ -1303,17 +1303,15 @@ filterbank* cig_create_melfreq_filterbank(int nf, FP_TYPE fnyq, int nchannel,
     FP_TYPE f_0 = j == 0 ? 0 : freqs[j - 1];
     FP_TYPE f_1 = freqs[j];
     FP_TYPE f_2 = freqs[j + 1];
-    if(f_0 > f_1 - min_width)
-      f_0 = max(0, f_1 - min_width);
-    if(f_2 < f_1 + min_width)
-      f_2 = f_1 + min_width;
+    // Keep at least 400 Hz between adjacent filter edges.
+    if(f_0 > f_1 - 400)
+      f_0 = max(0, f_1 - 400);
+    if(f_2 < f_1 + 400)
+      f_2 = f_1 + 400;
     int lower_idx = j == 0 ? 0 : floor(f_0 * nf / fnyq * scale);
-    int upper_idx = ceil(f_2 * nf / fnyq * scale);
-    int centr_idx = round(f_1 * nf / fnyq * scale);
-    upper_idx = min(upper_idx, nf);
-    centr_idx = min(centr_idx, upper_idx - 1);
-    lower_idx = min(lower_idx, centr_idx - 1);
-
+    // The next edge sets the ramp length, while the current edge limits its support.
+    int upper_idx = ceil(f_1 * nf / fnyq * scale);
+    int centr_idx = round(f_2 * nf / fnyq * scale);
     ret -> lower_idx[j] = lower_idx;
     ret -> upper_idx[j] = upper_idx;
     for(int k = lower_idx; k < centr_idx; k ++)
@@ -1431,7 +1429,6 @@ typedef struct {
   FP_TYPE A;
   FP_TYPE a;
   FP_TYPE E0;
-  FP_TYPE scale;
 } lfparam;
 
 static FP_TYPE efunc(FP_TYPE x, void* env) {
@@ -1439,46 +1436,22 @@ static FP_TYPE efunc(FP_TYPE x, void* env) {
   return 1.0 - exp_3((tmpparam -> Te - tmpparam -> T0) * x) - tmpparam -> Ta * x;
 }
 
-static FP_TYPE afunc(FP_TYPE x, lfparam* tmpparam) {
-  FP_TYPE C = tmpparam -> wg * tmpparam -> wg *
-              tmpparam -> sin_wgTe * tmpparam -> A -
-              tmpparam -> wg * tmpparam -> cos_wgTe;
-  FP_TYPE f = tmpparam -> sin_wgTe * tmpparam -> A * x * x +
-              tmpparam -> sin_wgTe * x +
-              tmpparam -> wg * exp_3(- x * tmpparam -> Te) + C;
-  return f;
-}
-
-static FP_TYPE aderiv(FP_TYPE x, lfparam* tmpparam) {
-  FP_TYPE d = 2 * tmpparam -> sin_wgTe * tmpparam -> A * x +
-              tmpparam -> sin_wgTe -
-              tmpparam -> wg * tmpparam -> Te * exp_3(- x * tmpparam -> Te);
-  return d;
-}
-
-static FP_TYPE newton_search(lfparam paramset) {
-  FP_TYPE a = 0;
-  for(int i = 0; i < 8; i ++)
-    a -= afunc(a, & paramset) / aderiv(a, & paramset);
-  return a;
+static FP_TYPE afunc(FP_TYPE x, void* env) {
+  lfparam* p = (lfparam*)env;
+  double polynomial = (x * x + p -> wg * p -> wg) * p -> sin_wgTe * p -> A;
+  return polynomial +
+         p -> sin_wgTe * x + p -> wg * exp_3(-x * p -> Te) - p -> wg * p -> cos_wgTe;
 }
 
 // Fant, Gunnar, Johan Liljencrants, and Qi-guang Lin. "A four-parameter model
 //    of glottal flow." STL-QPSR 4.1985 (1985): 1-13.
 static lfparam lfparam_from_lfmodel(lfmodel model) {
-  FP_TYPE scale = 1.0;
-  const FP_TYPE max_hz = 800.0f;
-  if(model.T0 < 1.0 / max_hz) {
-    scale = 1.0 / model.T0 / max_hz;
-    model.T0 = 1.0 / max_hz;
-  }
   lfparam ret = {
     .T0 = model.T0,
     .Te = model.T0 * model.te,
     .Tp = model.T0 * model.tp,
     .Ta = model.T0 * model.ta,
-    .a  = 0,
-    .scale = scale
+    .a  = 0
   };
   ret.wg = M_PI / ret.Tp;
   ret.sin_wgTe = sin_3(ret.wg * ret.Te);
@@ -1488,7 +1461,7 @@ static lfparam lfparam_from_lfmodel(lfmodel model) {
   ret.A = (1.0 - e_Te_T0) / (e * e * ret.Ta) +
           (ret.Te - ret.T0) * e_Te_T0 / (e * ret.Ta);
   ret.e = e;
-  ret.a = newton_search(ret);
+  ret.a = fzero(afunc, 0.0, 1e9, & ret);
   ret.E0 = -model.Ee / (exp_3(ret.a * ret.Te) * ret.sin_wgTe);
   return ret;
 }
@@ -1506,30 +1479,23 @@ FP_TYPE* cig_lfmodel_spectrum(lfmodel model, FP_TYPE* freq, int nf, FP_TYPE* dst
   FP_TYPE Te = tmpparam.Te;
   FP_TYPE Ta = tmpparam.Ta;
   FP_TYPE T0 = tmpparam.T0;
-  FP_TYPE e1eTa = e * (1.0 - e * Ta);
-  
+
   FP_TYPE* dst_magn = calloc(nf, sizeof(FP_TYPE));
   for(int i = 0; i < nf; i ++) {
-    FP_TYPE Omega = 2.0 * M_PI * freq[i] / tmpparam.scale;
-    cplx asubipif = c_cplx(a, - Omega);
+    cplx asubipif = c_cplx(a, -2.0 * M_PI * freq[i]);
     cplx P1 = c_div(c_cplx(E0, 0), c_add(c_mul(asubipif, asubipif), c_cplx(wg * wg, 0)));
     cplx P2 = c_add(c_cplx(wg, 0),
       c_mul(c_exp(c_mul(asubipif, c_cplx(Te, 0))),
             c_sub(c_mul(asubipif, c_cplx(sin_wgTe, 0)), c_cplx(wg * cos_wgTe, 0))
       ));
     cplx P3 = c_mul(c_cplx(model.Ee, 0), c_div(
-        c_exp(c_cplx(0, - Omega * Te)),
-        c_mul(c_cplx(0, e * Ta * Omega), c_cplx(e, Omega))
+        c_exp(c_cplx(0, -2.0 * M_PI * freq[i] * Te)),
+        c_mul(c_cplx(0, e * Ta * 2.0 * M_PI * freq[i]), c_cplx(e, 2.0 * M_PI * freq[i]))
       ));
-    cplx P4;
-    if(e1eTa < 1.0) { // use approximated version for numerical stability
-      P4 = c_cplx(0, -e * Ta * Omega);
-    } else {
-      P4 = c_sub(
-        c_mul(c_cplx(e1eTa, 0),
-              c_sub(c_cplx(1.0, 0), c_exp(c_cplx(0, -Omega * (T0 - Te))))),
-        c_cplx(0, e * Ta * Omega));
-    }
+    cplx P4 = c_sub(
+      c_mul(c_cplx(e * (1.0 - e * Ta), 0),
+            c_sub(c_cplx(1.0, 0), c_exp(c_cplx(0, -2.0 * M_PI * freq[i] * (T0 - Te))))),
+      c_cplx(0, e * Ta * 2.0 * M_PI * freq[i]));
     cplx G = c_add(c_mul(P1, P2), c_mul(P3, P4));
     dst_magn[i] = c_abs(G);
     if(isnan(dst_magn[i])) {
@@ -1552,15 +1518,15 @@ FP_TYPE* cig_lfmodel_period(lfmodel model, int fs, int n) {
   FP_TYPE T0 = tmpparam.T0;
 
   int i;
-  int ne = round(Te * fs / tmpparam.scale);
-  int nT = round(T0 * fs / tmpparam.scale);
+  int ne = round(Te * fs);
+  int nT = round(T0 * fs);
   FP_TYPE* y = calloc(n, sizeof(FP_TYPE));
-  for(i = 0; i < min(ne + 1, n); i ++) {
-    FP_TYPE t = (FP_TYPE)i / fs * tmpparam.scale;
+  for(i = 0; i < min(ne, n); i ++) {
+    FP_TYPE t = (FP_TYPE)i / fs;
     y[i] = E0 * exp_2(a * t) * sin_2(wg * t);
   }
   for(; i < min(nT, n); i ++) {
-    FP_TYPE t = (FP_TYPE)i / fs * tmpparam.scale;
+    FP_TYPE t = (FP_TYPE)i / fs;
     y[i] = - model.Ee / e / Ta * (exp_2(- e * (t - Te)) - exp_2(- e * (T0 - Te)));
   }
   return y;

@@ -106,6 +106,11 @@ set(LLSM_SOURCES
 )
 set_property(SOURCE ${LLSM_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -Og)
 
+if(MINGW)
+    set_property(SOURCE external/ciglet/ciglet-all.c APPEND PROPERTY COMPILE_DEFINITIONS
+        __USE_MINGW_ANSI_STDIO=0)
+endif()
+
 set(MORESAMPLER_SOURCES
     main.c
     logging.c
@@ -126,10 +131,7 @@ set(MORESAMPLER_SOURCES
     # wavtool
     wavtool.c
     # external: ciglet
-    external/ciglet/ciglet.c
-    external/ciglet/external/fftsg_h.c
-    external/ciglet/external/fast_median.c
-    external/ciglet/external/wavfile.c
+    external/ciglet/ciglet-all.c
     # external: libaiff 5.0 (AIFF/AIFC reader for audioread)
     external/libaiff/libaiff.c
     external/libaiff/aifx.c

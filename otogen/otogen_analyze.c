@@ -208,9 +208,9 @@ int otogen_analyze_audio(otogen_ctx *ctx)
 
     int nfft_fb = pow2_round(ctx->fft_sec * ctx->fs);
     filterbank *fbank = cig_create_melfreq_filterbank(nfft_fb / 2 + 1, ctx->fs * 0.5f,
-        ctx->nmel, ctx->fmin, ctx->fmax, 1.0f, 400.0f);
+        ctx->nmel, ctx->fmin, ctx->fmax, 1.0f);
     filterbank *fbank_d = cig_create_melfreq_filterbank(nfft_fb / 2 + 1, ctx->fs * 0.5f,
-        ctx->nmel_delta, ctx->fmin, ctx->fmax, 1.0f, 400.0f);
+        ctx->nmel_delta, ctx->fmin, ctx->fmax, 1.0f);
 
     ctx->observset = lrh_create_empty_observset(ctx->nfile);
     ctx->band_e = (FP_TYPE ***)calloc((size_t)ctx->nfile, sizeof(FP_TYPE **));

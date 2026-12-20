@@ -8,7 +8,6 @@
 
 #include "../config.h"
 #include "../external/ciglet/ciglet.h"
-#include "lmix_lf.h"
 #include "../external/libllsm/envelope.h"
 #include "../logging.h"
 #include "../resampler.h"
@@ -25,7 +24,7 @@ static FP_TYPE *lmix_frame_get_harmonic_amp(
             freq[i] = ((FP_TYPE)i + 1.0f) * frame->f0;
     }
     FP_TYPE *lf_phse = (FP_TYPE *)calloc((size_t)nhar, sizeof(FP_TYPE));
-    FP_TYPE *lf_amp = lmix_lfmodel_spectrum(lf, freq, nhar, lf_phse);
+    FP_TYPE *lf_amp = lfmodel_spectrum(lf, freq, nhar, lf_phse);
     FP_TYPE *lip_phse = (FP_TYPE *)calloc((size_t)nhar, sizeof(FP_TYPE));
     FP_TYPE *lip_amp = llsm_liprad(freq, nhar, 1.5f, lip_phse);
     FP_TYPE *vt_lin;
@@ -453,8 +452,8 @@ static lmix_shift_blob *lmix_shift_spectrum_core(
     lfmodel lf_s = lfmodel_from_rd(frame->rd, 1.0f / f0_old, 1.0f);
     lfmodel lf_d = lfmodel_from_rd(rd_new, 1.0f / f0_old, 1.0f);
     FP_TYPE *lf_phse = (FP_TYPE *)calloc((size_t)nhar_max, sizeof(FP_TYPE));
-    FP_TYPE *lf_src = lmix_lfmodel_spectrum(lf_s, har_freq, nhar_max, lf_phse);
-    FP_TYPE *lf_dst = lmix_lfmodel_spectrum(lf_d, har_freq, nhar_max, NULL);
+    FP_TYPE *lf_src = lfmodel_spectrum(lf_s, har_freq, nhar_max, lf_phse);
+    FP_TYPE *lf_dst = lfmodel_spectrum(lf_d, har_freq, nhar_max, NULL);
     FP_TYPE *lip = llsm_liprad(har_freq, nhar_old, 1.5f, NULL);
     FP_TYPE *spec = lmix_vt_to_faxis(
         vt_freq, frame->vt_magn, nhar_old * stride, faxis, nbin, fhar);
