@@ -111,6 +111,7 @@ set_property(SOURCE external/liblrhsmm/estimate.c APPEND PROPERTY COMPILE_OPTION
 
 if(MINGW)
     set_property(SOURCE external/ciglet/ciglet-all.c external/liblrhsmm/estimate.c
+        otogen/otogen.c otogen/otogen_analyze.c otogen/otogen_dict.c
         APPEND PROPERTY COMPILE_DEFINITIONS
         __USE_MINGW_ANSI_STDIO=0)
 endif()
@@ -160,9 +161,9 @@ set(MORESAMPLER_SOURCES
     llsmsynth.c
     # otogen (Lua 5.3 host + HSMM alignment)
     otogen/otogen.c
-    otogen/otogen_hash.c
     otogen/otogen_dict.c
     otogen/otogen_analyze.c
+    otogen/otogen_features.c
     # external: FastLZ (otogen G2P blobs)
     external/FastLZ/fastlz.c
     # external: cJSON
@@ -177,30 +178,24 @@ set(MORESAMPLER_SOURCES
     external/liblrhsmm/mempool.c
 )
 
-# Lua 5.3.3 runtime core (no lua.c or luac.c).
+# Lua 5.3.3 runtime with the libraries registered by Otogen.
 set(LUA_CORE_SOURCES
     external/lua/lapi.c
     external/lua/lauxlib.c
     external/lua/lbaselib.c
-    external/lua/lbitlib.c
     external/lua/lcode.c
-    external/lua/lcorolib.c
     external/lua/lctype.c
-    external/lua/ldblib.c
     external/lua/ldebug.c
     external/lua/ldo.c
     external/lua/ldump.c
     external/lua/lfunc.c
     external/lua/lgc.c
     external/lua/linit.c
-    external/lua/liolib.c
     external/lua/llex.c
     external/lua/lmathlib.c
     external/lua/lmem.c
-    external/lua/loadlib.c
     external/lua/lobject.c
     external/lua/lopcodes.c
-    external/lua/loslib.c
     external/lua/lparser.c
     external/lua/lstate.c
     external/lua/lstring.c

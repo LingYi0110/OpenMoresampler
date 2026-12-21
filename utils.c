@@ -113,32 +113,6 @@ wchar_t *wstr_ndup(const wchar_t *s, size_t n)
     return d;
 }
 
-wchar_t *utf8_to_wchar(const char *s)
-{
-    int n;
-    wchar_t *d;
-
-    if (s == NULL)
-        return NULL;
-    n = MultiByteToWideChar(65001, 0, s, -1, NULL, 0);
-    d = (wchar_t *)calloc((size_t)n, sizeof(wchar_t));
-    MultiByteToWideChar(65001, 0, s, -1, d, n);
-    return d;
-}
-
-char *wchar_to_utf8(const wchar_t *s)
-{
-    int n;
-    char *d;
-
-    if (s == NULL)
-        return NULL;
-    n = WideCharToMultiByte(65001, 0, s, -1, NULL, 0, NULL, NULL);
-    d = (char *)malloc((size_t)n);
-    WideCharToMultiByte(65001, 0, s, -1, d, n, NULL, NULL);
-    return d;
-}
-
 wchar_t *path_dir_prefix(const wchar_t *path)
 {
     size_t n = wcslen(path);

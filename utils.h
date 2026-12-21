@@ -16,8 +16,6 @@ BOOL path_is_directory(const wchar_t *path);
 
 wchar_t *wstr_dup(const wchar_t *s);
 wchar_t *wstr_ndup(const wchar_t *s, size_t n);
-wchar_t *utf8_to_wchar(const char *s);
-char *wchar_to_utf8(const wchar_t *s);
 wchar_t *path_dir_prefix(const wchar_t *path);
 wchar_t *path_basename(const wchar_t *path);
 int count_lines(const wchar_t *s);

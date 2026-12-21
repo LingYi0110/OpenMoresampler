@@ -124,6 +124,15 @@ static int math_ceil (lua_State *L) {
 }
 
 
+static int math_round (lua_State *L) {
+  if (lua_isinteger(L, 1))
+    lua_settop(L, 1);
+  else
+    pushnumint(L, l_mathop(round)(luaL_checknumber(L, 1)));
+  return 1;
+}
+
+
 static int math_fmod (lua_State *L) {
   if (lua_isinteger(L, 1) && lua_isinteger(L, 2)) {
     lua_Integer d = lua_tointeger(L, 2);
@@ -366,6 +375,7 @@ static const luaL_Reg mathlib[] = {
   {"rad",   math_rad},
   {"random",     math_random},
   {"randomseed", math_randomseed},
+  {"round", math_round},
   {"sin",   math_sin},
   {"sqrt",  math_sqrt},
   {"tan",   math_tan},

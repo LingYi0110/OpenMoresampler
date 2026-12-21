@@ -1,47 +1,137 @@
 #include "otogen.h"
 
-#include "../logging.h"
 #include "../utils.h"
 
-static otogen_plist *plist_new(const wchar_t *ph)
+otogen_hnode *otogen_node_create(const wchar_t *key, int index)
 {
-    otogen_plist *n = (otogen_plist *)malloc(sizeof(otogen_plist));
-    n->phoneme = wstr_dup(ph);
-    n->unused = 0;
-    n->next = NULL;
+    otogen_hnode *node = (otogen_hnode *)malloc(sizeof(otogen_hnode));
+    node->key = wstr_dup(key);
+    node->index = index;
+    node->next = NULL;
+    return node;
+}
+
+otogen_hnode *otogen_node_find(otogen_hnode *node, const wchar_t *key)
+{
+    do {
+        if (wcscmp(node->key, key) == 0)
+            break;
+        node = node->next;
+    } while (node != NULL);
+    return node;
+}
+
+int otogen_chain_length(otogen_hnode *node)
+{
+    int n = 0;
+    while (node != NULL) {
+        node = node->next;
+        n++;
+    }
     return n;
 }
 
-static void plist_free(otogen_plist *n)
+void otogen_node_free(otogen_hnode *node)
 {
-    while (n != NULL) {
-        otogen_plist *nx = n->next;
-        free(n->phoneme);
-        free(n);
-        n = nx;
+    if (node != NULL) {
+        free(node->key);
+        free(node);
     }
 }
 
-static otogen_plist *parse_phoneme_chain(const wchar_t *s)
+void otogen_chain_free(otogen_hnode *node)
 {
-    const wchar_t *p = s;
-    otogen_plist *head = NULL;
-    otogen_plist **tail = &head;
-
-    while (*p) {
-        const wchar_t *start = p;
-        while (*p && *p != L',')
-            p++;
-        {
-            wchar_t *tok = wstr_ndup(start, (size_t)(p - start));
-            *tail = plist_new(tok);
-            free(tok);
-        }
-        tail = &(*tail)->next;
-        if (*p == L',')
-            p++;
+    if (node != NULL) {
+        free(node->key);
+        otogen_chain_free(node->next);
+        free(node);
     }
-    return head;
+}
+
+static unsigned hash_wchar(const wchar_t *s, int nbucket)
+{
+    int n = (int)wcslen(s);
+    unsigned hash = 0;
+    for (int i = 0; i < n; i++)
+        hash = (33 * hash) ^ s[i];
+    return n > 0 ? hash % (unsigned)nbucket : 0;
+}
+
+otogen_hash *otogen_hash_create(int nbucket)
+{
+    otogen_hash *h = (otogen_hash *)malloc(sizeof(otogen_hash));
+    h->count = 0;
+    h->nbucket = nbucket;
+    h->head = (otogen_hnode **)calloc(nbucket, sizeof(otogen_hnode *));
+    h->tail = (otogen_hnode **)calloc(nbucket, sizeof(otogen_hnode *));
+    return h;
+}
+
+void otogen_hash_insert(otogen_hash *h, const wchar_t *key, int index)
+{
+    unsigned b = hash_wchar(key, h->nbucket);
+    otogen_hnode *node = otogen_node_create(key, index);
+    if (h->head[b] != NULL) {
+        h->tail[b]->next = node;
+        h->tail[b] = node;
+    } else {
+        h->head[b] = node;
+        h->tail[b] = node;
+    }
+    h->count++;
+}
+
+otogen_hnode *otogen_hash_find(otogen_hash *h, const wchar_t *key)
+{
+    unsigned b = hash_wchar(key, h->nbucket);
+    otogen_hnode *node = h->head[b];
+    return node ? otogen_node_find(node, key) : NULL;
+}
+
+otogen_label *otogen_label_create(size_t count)
+{
+    otogen_label *lab = (otogen_label *)malloc(sizeof(otogen_label));
+    lab->tbegin = (FP_TYPE *)calloc(count, sizeof(FP_TYPE));
+    lab->tend = (FP_TYPE *)calloc(count, sizeof(FP_TYPE));
+    lab->phoneme = (wchar_t **)calloc(count, sizeof(wchar_t *));
+    lab->grapheme = (wchar_t **)calloc(count, sizeof(wchar_t *));
+    lab->nseg = (int)count;
+    return lab;
+}
+
+void otogen_label_free(otogen_label *lab)
+{
+    if (lab == NULL)
+        return;
+    free(lab->tbegin);
+    free(lab->tend);
+    otogen_free_strings(lab->phoneme, lab->nseg);
+    otogen_free_strings(lab->grapheme, lab->nseg);
+    free(lab);
+}
+
+void otogen_hash_free(otogen_hash *h)
+{
+    if (h == NULL)
+        return;
+    for (int i = 0; i < h->nbucket; i++)
+        otogen_chain_free(h->head[i]);
+    free(h->head);
+    free(h->tail);
+    free(h);
+}
+
+otogen_hnode *otogen_split(const wchar_t *text, wchar_t sep, int limit)
+{
+    size_t n = 0;
+    while (text[n] && text[n] != sep)
+        n++;
+    wchar_t *token = limit ? wstr_ndup(text, n) : wstr_dup(text);
+    otogen_hnode *node = otogen_node_create(token, 0);
+    free(token);
+    if (limit && text[n])
+        node->next = otogen_split(text + n + 1, sep, limit - 1);
+    return node;
 }
 
 otogen_g2p *otogen_g2p_from_csv(const wchar_t *text)
@@ -74,40 +164,24 @@ otogen_g2p *otogen_g2p_from_csv(const wchar_t *text)
     }
 
     otogen_g2p *g = (otogen_g2p *)malloc(sizeof(otogen_g2p));
-    g->map = otogen_hash_create(nline > 0 ? nline : 1);
-    g->chains = (otogen_plist **)malloc((size_t)nline * sizeof(otogen_plist *));
+    g->map = otogen_hash_create(nline);
+    g->chains = (otogen_hnode **)malloc((size_t)nline * sizeof(otogen_hnode *));
     g->max_glen = 0;
     int line_i = 0;
     signed int i = 0;
     while (i < n) {
         signed int start = i;
-        if (text[i] == 13 || text[i] == 10) {
-            while (i < n && (text[i] == 10 || text[i] == 13))
-                i++;
-            continue;
-        }
         while (i < n && text[i] != 10 && text[i] != 13)
             i++;
-        signed int len = i - start;
-        wchar_t *line = wstr_ndup(&text[start], (size_t)len);
-        wchar_t *comma = wcschr(line, L',');
-        wchar_t *grapheme;
-        otogen_plist *chain;
-        if (comma == NULL) {
-            grapheme = wstr_dup(line);
-            chain = NULL;
-        } else {
-            grapheme = wstr_ndup(line, (size_t)(comma - line));
-            chain = parse_phoneme_chain(comma + 1);
-        }
-        otogen_hash_insert(g->map, grapheme, line_i);
-        g->chains[line_i] = chain;
-        size_t glen = wcslen(grapheme);
+        wchar_t *line = wstr_ndup(text + start, i - start);
+        otogen_hnode *fields = otogen_split(line, L',', -1);
+        otogen_hash_insert(g->map, fields->key, line_i);
+        g->chains[line_i++] = fields->next;
+        size_t glen = wcslen(fields->key);
         if (g->max_glen < glen)
             g->max_glen = glen;
-        free(grapheme);
+        otogen_node_free(fields);
         free(line);
-        line_i++;
         while (i < n && (text[i] == 10 || text[i] == 13))
             i++;
     }
@@ -118,39 +192,18 @@ void otogen_g2p_free(otogen_g2p *g)
 {
     if (g == NULL)
         return;
-    if (g->chains != NULL && g->map != NULL) {
-        for (int i = 0; i < g->map->count; i++)
-            plist_free(g->chains[i]);
-        free(g->chains);
-    }
+    for (int i = 0; i < g->map->count; i++)
+        otogen_chain_free(g->chains[i]);
+    free(g->chains);
     otogen_hash_free(g->map);
     free(g);
 }
 
-void otogen_label_free(otogen_label *lab)
-{
-    if (lab == NULL)
-        return;
-    for (int i = 0; i < lab->nseg; i++) {
-        free(lab->phoneme[i]);
-        free(lab->grapheme[i]);
-    }
-    free(lab->tbegin);
-    free(lab->tend);
-    free(lab->phoneme);
-    free(lab->grapheme);
-    free(lab);
-}
-
 otogen_label *otogen_g2p_apply(otogen_g2p *g, const wchar_t *text)
 {
-    signed int n = (signed int)wcslen(text);
-    otogen_plist sil1;
-    sil1.phoneme = wstr_dup(L"sil1");
-    sil1.unused = -1;
-    sil1.next = NULL;
-    otogen_plist *head = &sil1;
-    otogen_plist *cur = head;
+    int n = (int)wcslen(text);
+    otogen_hnode *head = otogen_node_create(L"sil1", -1);
+    otogen_hnode *cur = head;
     int pos = 0;
     while (pos < n) {
         int take = (int)g->max_glen;
@@ -175,78 +228,52 @@ otogen_label *otogen_g2p_apply(otogen_g2p *g, const wchar_t *text)
             pos++;
             continue;
         }
-        {
-            otogen_plist *nnode = plist_new(hit->key);
-            nnode->unused = hit->index;
-            cur->next = nnode;
-            cur = nnode;
-            pos += (int)wcslen(hit->key);
-        }
+        pos += (int)wcslen(hit->key);
+        cur->next = otogen_node_create(hit->key, hit->index);
+        cur = cur->next;
     }
-    otogen_plist sil2;
-    sil2.phoneme = wstr_dup(L"sil2");
-    sil2.unused = -2;
-    sil2.next = NULL;
-    cur->next = &sil2;
+    cur->next = otogen_node_create(L"sil2", -2);
 
     int nseg = 0;
-    otogen_plist *walk = head;
-    while (walk != NULL) {
-        if (walk->unused < 0)
-            nseg++;
-        else {
-            otogen_plist *ch = g->chains[walk->unused];
-            while (ch != NULL) {
-                nseg++;
-                ch = ch->next;
-            }
-        }
-        walk = walk->next;
-    }
+    for (cur = head; cur != NULL; cur = cur->next)
+        nseg += cur->index < 0 ? 1 : otogen_chain_length(g->chains[cur->index]);
 
-    otogen_label *lab = (otogen_label *)malloc(sizeof(otogen_label));
-    lab->tbegin = (FP_TYPE *)calloc((size_t)nseg, sizeof(FP_TYPE));
-    lab->tend = (FP_TYPE *)calloc((size_t)nseg, sizeof(FP_TYPE));
-    lab->phoneme = (wchar_t **)calloc((size_t)nseg, sizeof(wchar_t *));
-    lab->grapheme = (wchar_t **)calloc((size_t)nseg, sizeof(wchar_t *));
-    lab->nseg = nseg;
-    int out_i = 0;
-    walk = head;
-    while (walk != NULL) {
-        if (walk->unused < 0) {
-            lab->phoneme[out_i] = wstr_dup(walk->phoneme);
-            lab->grapheme[out_i] = NULL;
-            out_i++;
+    otogen_label *lab = otogen_label_create(nseg);
+    int out = 0;
+    for (cur = head; cur != NULL; cur = cur->next) {
+        if (cur->index < 0) {
+            lab->phoneme[out++] = wstr_dup(cur->key);
         } else {
-            otogen_plist *ch = g->chains[walk->unused];
-            if (ch != NULL)
-                lab->grapheme[out_i] = wstr_dup(walk->phoneme);
-            while (ch != NULL) {
-                lab->phoneme[out_i] = wstr_dup(ch->phoneme);
-                out_i++;
-                ch = ch->next;
-            }
+            otogen_hnode *ph = g->chains[cur->index];
+            if (ph != NULL)
+                lab->grapheme[out] = wstr_dup(cur->key);
+            for (; ph != NULL; ph = ph->next)
+                lab->phoneme[out++] = wstr_dup(ph->key);
         }
-        walk = walk->next;
     }
-
-    free(sil1.phoneme);
-    free(sil2.phoneme);
-    walk = head->next;
-    while (walk != NULL && walk != &sil2) {
-        otogen_plist *nx = walk->next;
-        free(walk->phoneme);
-        free(walk);
-        walk = nx;
-    }
+    otogen_chain_free(head);
     return lab;
 }
 
-otogen_phdict *otogen_phdict_from_json(const char *json)
+static void add_category(otogen_hash *category, otogen_hash *all, cJSON *it)
 {
-    cJSON *root = cJSON_Parse(json);
-    if (root == NULL)
-        return NULL;
+    while (it != NULL) {
+        wchar_t *w = mbs_to_wchar(it->valuestring);
+        otogen_hnode *node = otogen_hash_find(all, w);
+        if (node == NULL) {
+            fprintf(stderr, "Unidentified phoneme '%s' in phoneme dictionary.\n", it->valuestring);
+            free(w);
+            /* The original retries the same entry on lookup failure. */
+            continue;
+        }
+        otogen_hash_insert(category, w, node->index);
+        it = it->next;
+        free(w);
+    }
+}
+
+otogen_phdict *otogen_phdict_from_json(cJSON *root)
+{
     cJSON *phoneme = cJSON_GetObjectItem(root, "phoneme-list");
     cJSON *cons = cJSON_GetObjectItem(root, "consonant-list");
     cJSON *vowel = cJSON_GetObjectItem(root, "vowel-list");
@@ -256,26 +283,36 @@ otogen_phdict *otogen_phdict_from_json(const char *json)
     cJSON *silence = cJSON_GetObjectItem(root, "silence-list");
     if (phoneme == NULL || cons == NULL || vowel == NULL || voiced == NULL
         || unvoiced == NULL || semi == NULL || silence == NULL) {
-        cJSON_Delete(root);
         return NULL;
     }
     int n = cJSON_GetArraySize(phoneme);
+    cJSON *it = cJSON_GetArrayItem(phoneme, 0);
+    cons = cJSON_GetArrayItem(cons, 0);
     otogen_phdict *d = (otogen_phdict *)malloc(sizeof(otogen_phdict));
     d->names = (wchar_t **)malloc((size_t)n * sizeof(wchar_t *));
-    d->all = otogen_hash_create(n > 0 ? n : 1);
-    int i = 0;
-    for (cJSON *it = phoneme->child; it != NULL; it = it->next) {
+    d->all = otogen_hash_create(n);
+    d->consonant = otogen_hash_create(n);
+    d->vowel = otogen_hash_create(n);
+    d->voiced = otogen_hash_create(n);
+    d->unvoiced = otogen_hash_create(n);
+    d->semi = otogen_hash_create(n);
+    d->silence = otogen_hash_create(n);
+    for (int i = 0; it != NULL; it = it->next, i++) {
         wchar_t *w = mbs_to_wchar(it->valuestring);
         otogen_hash_insert(d->all, w, i);
-        d->names[i++] = w;
+        d->names[i] = w;
     }
-    d->consonant = otogen_hash_from_cjson_array(cons, d->all);
-    d->vowel = otogen_hash_from_cjson_array(vowel, d->all);
-    d->voiced = otogen_hash_from_cjson_array(voiced, d->all);
-    d->unvoiced = otogen_hash_from_cjson_array(unvoiced, d->all);
-    d->semi = otogen_hash_from_cjson_array(semi, d->all);
-    d->silence = otogen_hash_from_cjson_array(silence, d->all);
-    cJSON_Delete(root);
+    vowel = cJSON_GetArrayItem(vowel, 0);
+    voiced = cJSON_GetArrayItem(voiced, 0);
+    unvoiced = cJSON_GetArrayItem(unvoiced, 0);
+    semi = cJSON_GetArrayItem(semi, 0);
+    silence = cJSON_GetArrayItem(silence, 0);
+    add_category(d->consonant, d->all, cons);
+    add_category(d->vowel, d->all, vowel);
+    add_category(d->voiced, d->all, voiced);
+    add_category(d->unvoiced, d->all, unvoiced);
+    add_category(d->semi, d->all, semi);
+    add_category(d->silence, d->all, silence);
     return d;
 }
 
@@ -283,47 +320,49 @@ void otogen_phdict_free(otogen_phdict *d)
 {
     if (d == NULL)
         return;
-    if (d->names != NULL && d->all != NULL) {
-        for (int i = 0; i < d->all->count; i++)
-            free(d->names[i]);
-        free(d->names);
-    }
-    otogen_hash_free(d->all);
+    otogen_free_strings(d->names, d->all->count);
     otogen_hash_free(d->consonant);
     otogen_hash_free(d->vowel);
     otogen_hash_free(d->voiced);
     otogen_hash_free(d->unvoiced);
     otogen_hash_free(d->semi);
     otogen_hash_free(d->silence);
+    otogen_hash_free(d->all);
     free(d);
 }
 
 int otogen_is_consonant(otogen_phdict *d, const wchar_t *ph)
 {
-    return d != NULL && otogen_hash_has(d->consonant, ph);
+    return otogen_hash_find(d->consonant, ph) != NULL;
 }
 
 int otogen_is_vowel(otogen_phdict *d, const wchar_t *ph)
 {
-    return d != NULL && otogen_hash_has(d->vowel, ph);
+    return otogen_hash_find(d->vowel, ph) != NULL;
 }
 
 int otogen_is_voiced(otogen_phdict *d, const wchar_t *ph)
 {
-    return d != NULL && otogen_hash_has(d->voiced, ph);
+    return otogen_hash_find(d->voiced, ph) != NULL;
 }
 
 int otogen_is_unvoiced(otogen_phdict *d, const wchar_t *ph)
 {
-    return d != NULL && otogen_hash_has(d->unvoiced, ph);
+    return otogen_hash_find(d->unvoiced, ph) != NULL;
 }
 
 int otogen_is_semi(otogen_phdict *d, const wchar_t *ph)
 {
-    return d != NULL && otogen_hash_has(d->semi, ph);
+    return otogen_hash_find(d->semi, ph) != NULL;
 }
 
 int otogen_is_silence(otogen_phdict *d, const wchar_t *ph)
 {
-    return d != NULL && otogen_hash_has(d->silence, ph);
+    return otogen_hash_find(d->silence, ph) != NULL;
+}
+
+int otogen_phoneme_index(otogen_phdict *d, const wchar_t *ph)
+{
+    otogen_hnode *node = otogen_hash_find(d->all, ph);
+    return node ? node->index : -1;
 }

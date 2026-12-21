@@ -255,10 +255,8 @@ typedef union {
 FP_TYPE* wavread_fp(FILE* fp, int* fs, int* nbit, int* wav_length) {
   int format_tag = 0;
   int nchannel = 1;
-  if (GetParameters(fp, fs, nbit, wav_length, & format_tag, & nchannel) == false) {
-    fclose(fp);
+  if (GetParameters(fp, fs, nbit, wav_length, & format_tag, & nchannel) == false)
     return NULL;
-  }
 
   FP_TYPE *waveform = calloc(*wav_length, sizeof(FP_TYPE));
   if (waveform == NULL) return NULL;

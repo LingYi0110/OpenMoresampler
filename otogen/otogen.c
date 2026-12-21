@@ -5,18 +5,38 @@
 #include "../logging.h"
 #include "../utils.h"
 
-static int g_otogen_luac_fed;
-static wchar_t *g_g2p_hiragana;
-static wchar_t *g_g2p_romaji;
-static wchar_t *g_g2p_english;
-
-
 static const luaL_Reg otogen_ext_regs[] = {
     {"is_consonant", otogen_lua_is_consonant},
     {"printstr", otogen_lua_printstr},
     {"readstr", otogen_lua_readstr},
     {NULL, NULL}
 };
+
+static inline wchar_t *utf8_to_wchar(const char *s)
+{
+    int n;
+    wchar_t *d;
+
+    if (s == NULL)
+        return NULL;
+    n = MultiByteToWideChar(65001, 0, s, -1, NULL, 0);
+    d = (wchar_t *)calloc((size_t)n, sizeof(wchar_t));
+    MultiByteToWideChar(65001, 0, s, -1, d, n);
+    return d;
+}
+
+static inline char *wchar_to_utf8(const wchar_t *s)
+{
+    int n;
+    char *d;
+
+    if (s == NULL)
+        return NULL;
+    n = WideCharToMultiByte(65001, 0, s, -1, NULL, 0, NULL, NULL);
+    d = (char *)malloc((size_t)n);
+    WideCharToMultiByte(65001, 0, s, -1, d, n, NULL, NULL);
+    return d;
+}
 
 int otogen_lua_printstr(lua_State *L)
 {
@@ -36,20 +56,15 @@ int otogen_lua_readstr(lua_State *L)
     char buf[256];
     memset(buf, 0, 256);
     fgets(buf, 256, stdin);
-    int i = 255;
-    while (i >= 0) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c > 13)
-            break;
-        if (((9217 >> c) & 1) == 0)
-            break;
-        buf[i--] = 0;
-        if (buf == &buf[i + 1])
+    for (int i = 255; i > 0; i--) {
+        if (buf[i] == '\r' || buf[i] == '\n' || buf[i] == '\0')
+            buf[i] = '\0';
+        else
             break;
     }
     wchar_t *w = mbs_to_wchar(buf);
     char *utf8 = wchar_to_utf8(w);
-    lua_pushstring(L, utf8 ? utf8 : "");
+    lua_pushstring(L, utf8);
     free(utf8);
     free(w);
     return 1;
@@ -67,7 +82,7 @@ int otogen_lua_is_consonant(lua_State *L)
     return 1;
 }
 
-wchar_t *otogen_fastlz_to_wchar(const void *src, size_t clen, int dlen)
+static wchar_t *otogen_fastlz_to_wchar(const void *src, size_t clen, int dlen)
 {
     size_t cap = (size_t)dlen + 512;
     void *buf = calloc(cap, 1);
@@ -80,7 +95,7 @@ wchar_t *otogen_fastlz_to_wchar(const void *src, size_t clen, int dlen)
         memcpy(buf, tmp, n);
         free(tmp);
         pass--;
-    } while (pass != 0);
+    } while (pass > 0);
     if (strlen((const char *)buf) != n)
         ((char *)buf)[n] = 0;
     int count = MultiByteToWideChar(65001, 0, (LPCCH)buf, -1, NULL, 0);
@@ -94,9 +109,10 @@ const char *otogen_luac_reader(lua_State *L, void *ud, size_t *sz)
 {
     (void)L;
     (void)ud;
-    if (g_otogen_luac_fed != 0)
+    static int fed;
+    if (fed)
         return NULL;
-    g_otogen_luac_fed = 1;
+    fed = 1;
 #if MORESAMPLER_ARCH == 64
     *sz = otogen_luac64_size;
     return (const char *)otogen_luac64;
@@ -131,7 +147,7 @@ static void push_label_table(lua_State *L, otogen_ctx *ctx, int fi)
                 lua_pushnil(L);
             }
             lua_setfield(L, -2, "grapheme");
-            lua_seti(L, -2, k + 1);
+            lua_rawseti(L, -2, k + 1);
         }
     }
     char *name = wchar_to_utf8(base);
@@ -141,7 +157,7 @@ static void push_label_table(lua_State *L, otogen_ctx *ctx, int fi)
     free(base);
 }
 
-static int load_index_csv(otogen_ctx *ctx, const wchar_t *dir, const wchar_t *text)
+static void load_index_csv(otogen_ctx *ctx, const wchar_t *dir, const wchar_t *text)
 {
     wchar_t *pref = path_dir_prefix(dir);
     int nline = count_lines(text);
@@ -185,7 +201,6 @@ static int load_index_csv(otogen_ctx *ctx, const wchar_t *dir, const wchar_t *te
     }
     ctx->nfile = n;
     free(pref);
-    return n;
 }
 
 static int greedy_unmatched(otogen_g2p *g, const wchar_t *alias)
@@ -193,8 +208,6 @@ static int greedy_unmatched(otogen_g2p *g, const wchar_t *alias)
     signed int n = (signed int)wcslen(alias);
     int pos = 0;
 
-    if (n <= 0)
-        return 1;
     while (pos < n) {
         int take = (int)g->max_glen;
         int found = 0;
@@ -217,9 +230,113 @@ static int greedy_unmatched(otogen_g2p *g, const wchar_t *alias)
     return 0;
 }
 
+static inline void pool_vowel_gmms(otogen_ctx *ctx)
+{
+    lrh_model *model = ctx->model;
+    int nstream = model->nstream;
+    int nstate = ctx->nstate;
+    int ngmm;
+    lrh_gmm_stat **gmm_stats;
+    lrh_duration_stat **dur_stats;
+
+    ngmm = model->streams[0]->ngmm;
+    gmm_stats = (lrh_gmm_stat **)malloc((size_t)nstream * sizeof(lrh_gmm_stat *));
+    dur_stats = (lrh_duration_stat **)malloc((size_t)nstate * sizeof(lrh_duration_stat *));
+    for (int s = 0; s < nstream; s++)
+        gmm_stats[s] = lrh_gmm_stat_from_gmm(model->streams[s]->gmms[0]);
+    for (int i = 0; i < nstate; i++)
+        dur_stats[i] = lrh_duration_stat_from_duration(model->durations[0]);
+
+    if (ngmm > 0) {
+        for (int s = 0; s < nstream; s++) {
+            lrh_stream *stm = model->streams[s];
+            for (int i = 0; i < ngmm; i++) {
+                int ph = i / nstate;
+                int stt = i % nstate;
+                wchar_t *name = ctx->phdict->names[ph];
+                lrh_duration_stat *ds;
+                lrh_gmm_stat *gs;
+                lrh_gmm *gmm;
+                int ndim;
+
+                if (otogen_is_silence(ctx->phdict, name)
+                    || otogen_is_consonant(ctx->phdict, name))
+                    continue;
+                ds = dur_stats[stt];
+                ds->ocpsum += 1.0f;
+                ds->valsum += model->durations[i]->mean;
+                ds->sqrsum += model->durations[i]->var;
+                gs = gmm_stats[s];
+                gs->ocpsum += 1.0f;
+                gs->weightsum[0] += 1.0f;
+                ndim = gs->ndim;
+                if (ndim <= 0)
+                    continue;
+                gmm = stm->gmms[i];
+                for (int k = 0; k < ndim; k++) {
+                    gs->valsum[k] += gmm->mean[k];
+                    gs->sqrsum[k] += gmm->var[k];
+                }
+            }
+        }
+    }
+
+    for (int s = 0; s < nstream; s++) {
+        lrh_gmm_stat *gs = gmm_stats[s];
+        int ndim = gs->ndim;
+        if (ndim <= 0)
+            continue;
+        for (int k = 0; k < ndim; k++) {
+            gs->valsum[k] /= gs->ocpsum;
+            gs->sqrsum[k] /= gs->ocpsum;
+        }
+    }
+    for (int i = 0; i < nstate; i++) {
+        lrh_duration_stat *ds = dur_stats[i];
+        ds->valsum /= ds->ocpsum;
+        ds->sqrsum = 1.0f;
+    }
+
+    if (ngmm > 0) {
+        for (int s = 0; s < nstream; s++) {
+            lrh_stream *stm = model->streams[s];
+            lrh_gmm_stat *gs = gmm_stats[s];
+            int ndim = gs->ndim;
+            for (int i = 0; i < ngmm; i++) {
+                int ph = i / nstate;
+                wchar_t *name = ctx->phdict->names[ph];
+                lrh_gmm *gmm;
+
+                if (otogen_is_silence(ctx->phdict, name)
+                    || otogen_is_consonant(ctx->phdict, name))
+                    continue;
+                if (ndim <= 0)
+                    continue;
+                gmm = stm->gmms[i];
+                for (int k = 0; k < ndim; k++) {
+                    gmm->mean[k] = gs->valsum[k];
+                    gmm->var[k] = gs->sqrsum[k];
+                }
+            }
+        }
+    }
+
+    for (int s = 0; s < model->nstream; s++)
+        lrh_delete_gmm_stat(gmm_stats[s]);
+    for (int i = 0; i < nstate; i++)
+        lrh_delete_duration_stat(dur_stats[i]);
+    free(gmm_stats);
+    free(dur_stats);
+}
+
 int main_oto_generation(int argc, char **argv)
 {
     (void)argc;
+    int rc = 1;
+    otogen_ctx *ctx = NULL;
+    wchar_t *hiragana = NULL, *romaji = NULL, *english = NULL;
+    wchar_t *src_dir = NULL;
+    wchar_t *oto_path = NULL;
     lua_State *L = luaL_newstate();
     luaL_openlibs(L);
     luaL_checkversion(L);
@@ -237,41 +354,38 @@ int main_oto_generation(int argc, char **argv)
     }
 
     log_tee_printf("=== Moresampler oto.ini Generation Mode ===\n");
-    wchar_t *src_dir = mbs_to_wchar(argv[1]);
-    wchar_t *oto_path;
+    src_dir = mbs_to_wchar(argv[1]);
     {
         wchar_t *pref = path_dir_prefix(src_dir);
         oto_path = wstr_concat(pref, L"oto.ini");
         free(pref);
     }
 
-    g_g2p_hiragana = otogen_fastlz_to_wchar(g2p_hiragana_flz, g2p_hiragana_flz_size, g2p_hiragana_dlen);
-    g_g2p_romaji = otogen_fastlz_to_wchar(g2p_romaji_flz, g2p_romaji_flz_size, g2p_romaji_dlen);
-    g_g2p_english = otogen_fastlz_to_wchar(g2p_english_flz, g2p_english_flz_size, g2p_english_dlen);
-
-    otogen_ctx *ctx = otogen_ctx_create();
-    ctx->fft_sec = 0.4f;
+    hiragana = otogen_fastlz_to_wchar(g2p_hiragana_flz, g2p_hiragana_flz_size, g2p_hiragana_dlen);
+    romaji = otogen_fastlz_to_wchar(g2p_romaji_flz, g2p_romaji_flz_size, g2p_romaji_dlen);
+    english = otogen_fastlz_to_wchar(g2p_english_flz, g2p_english_flz_size, g2p_english_dlen);
+    ctx = otogen_ctx_create();
 
     log_tee_printf("1) Japanese (hiragana/katakana)\n2) Japanese (romaji)\n3) English (arpasing)\n");
     log_tee_printf("Please select the input format: ");
     char buf[256];
-    fgets(buf, 256, stdin);
+    fgets(buf, sizeof(buf), stdin);
     const char *lang;
     const char *variant;
     if (buf[0] == '1') {
-        ctx->g2p = otogen_g2p_from_csv(g_g2p_hiragana);
-        ctx->phdict = otogen_phdict_from_json(k_phoneme_jp_json);
+        ctx->g2p = otogen_g2p_from_csv(hiragana);
+        otogen_load_phdict(ctx, k_phoneme_jp_json);
         variant = "hiragana";
         lang = "japanese";
     } else if (buf[0] == '2') {
-        ctx->g2p = otogen_g2p_from_csv(g_g2p_romaji);
-        ctx->phdict = otogen_phdict_from_json(k_phoneme_jp_json);
+        ctx->g2p = otogen_g2p_from_csv(romaji);
+        otogen_load_phdict(ctx, k_phoneme_jp_json);
         variant = "romaji";
         lang = "japanese";
     } else {
-        ctx->g2p = otogen_g2p_from_csv(g_g2p_english);
-        ctx->phdict = otogen_phdict_from_json(k_phoneme_en_json);
-        ctx->pad_sec = 0.07f;
+        ctx->g2p = otogen_g2p_from_csv(english);
+        otogen_load_phdict(ctx, k_phoneme_en_json);
+        ctx->refine_sec = 0.07f;
         variant = "arpasing";
         lang = "english";
     }
@@ -288,37 +402,27 @@ int main_oto_generation(int argc, char **argv)
     wchar_t *idx_dir = path_dir_prefix(src_dir);
     wchar_t *idx_path = wstr_concat(idx_dir, L"index.csv");
     wchar_t *idx_text = read_file_acp(idx_path);
+    free(idx_path);
+    free(idx_dir);
     if (idx_text == NULL) {
-        free(idx_path);
-        free(idx_dir);
         if (otogen_scan_wavs(ctx, src_dir) == 0) {
             log_tee_printf("Error: can't access directory.\n");
-            getchar();
-            return 1;
+            goto wait_fail;
         }
         log_tee_printf("%d .wav files detected.\n", ctx->nfile);
         if (ctx->nfile <= 14) {
             log_tee_printf("Insufficient data to initialize training. At least 15 .wav files are required.\n");
-            getchar();
-            return 1;
+            goto wait_fail;
         }
-        if (otogen_aliases_from_wavs(ctx) == 0) {
-            getchar();
-            return 1;
-        }
+        if (otogen_aliases_from_wavs(ctx) == 0)
+            goto wait_fail;
     } else {
         load_index_csv(ctx, src_dir, idx_text);
         free(idx_text);
-        free(idx_path);
-        free(idx_dir);
     }
 
     {
-        wchar_t *pref = path_dir_prefix(src_dir);
-        wchar_t *oto_in = wstr_concat(pref, L"oto.ini");
-        wchar_t *oto_w = read_file_acp(oto_in);
-        free(pref);
-        free(oto_in);
+        wchar_t *oto_w = read_file_acp(oto_path);
         if (oto_w != NULL) {
             char *utf8 = wchar_to_utf8(oto_w);
             lua_getglobal(L, "config");
@@ -329,8 +433,6 @@ int main_oto_generation(int argc, char **argv)
             free(oto_w);
         }
     }
-    free(src_dir);
-
     lua_getglobal(L, "lconfig");
     err = lua_pcall(L, 0, 0, 0);
     if (err != 0) {
@@ -395,13 +497,13 @@ int main_oto_generation(int argc, char **argv)
 
     log_tee_printf("Initializing model...\n");
     otogen_init_model(ctx, 0);
-    ctx->boundary_model = otogen_bmodel_from_table();
+    otogen_load_boundary_model(ctx);
     if (ctx->model == NULL)
         goto wait_fail;
 
-    lrh_output_vfloor = 30.0f;
-    lrh_duration_vfloor = 0.5f;
-    ctx->model->streams[0]->weight = 0.5f;
+    lrh_duration_vfloor = 30.0f;
+    lrh_output_vfloor = 0.5f;
+    ctx->model->streams[1]->weight = 0.5f;
 
     log_tee_printf("Training (1st stage)...\n");
     {
@@ -420,7 +522,7 @@ int main_oto_generation(int argc, char **argv)
                     lrh_seg *seg = ctx->segset->samples[fi];
 
                     seg->time[seg->nseg - 1] = ob->nt;
-                    lrh_inference_stprune = (FP_TYPE)ctx->infer_nt[fi];
+                    lrh_inference_duration_extra = ctx->duration_extra[fi];
                     FP_TYPE ll = lrh_estimate_geometric(st, ctx->model, ob, seg);
                     if (ll < -1000000000.0)
                         fprintf(stderr,
@@ -432,7 +534,7 @@ int main_oto_generation(int argc, char **argv)
             FP_TYPE mean = sum / (FP_TYPE)ctx->nfile;
             printf("Mean log likelihood = %f\n", (double)mean);
             lrh_model_update(ctx->model, st, 1);
-            otogen_pool_vowel_gmms(ctx);
+            pool_vowel_gmms(ctx);
             lrh_delete_model_stat(st);
             if ((unsigned)(it - 1) > 1 && prev + 1.0 >= (double)mean) {
                 printf("Convergence reached at iteration %d.\n", it);
@@ -448,10 +550,10 @@ int main_oto_generation(int argc, char **argv)
     otogen_train(ctx, 7, 1);
 
     log_tee_printf("Editing model...\n");
-    otogen_edit_silence_floor(ctx);
+    otogen_limit_consonant_durations(ctx);
 
-    lrh_output_vfloor = 1.0f;
-    lrh_duration_vfloor = 0.01f;
+    lrh_duration_vfloor = 1.0f;
+    lrh_output_vfloor = 0.01f;
     puts("Training (3rd stage)...");
     otogen_train(ctx, 6, 1);
     puts("Aligning...");
@@ -472,7 +574,7 @@ int main_oto_generation(int argc, char **argv)
     lua_createtable(L, 0, 0);
     for (int i = 0; i < ctx->nfile; i++) {
         push_label_table(L, ctx, i);
-        lua_seti(L, -2, i + 1);
+        lua_rawseti(L, -2, i + 1);
     }
     lua_setfield(L, -2, "label_list");
     {
@@ -491,29 +593,36 @@ int main_oto_generation(int argc, char **argv)
     wchar_t *result_w = utf8_to_wchar(result);
     FILE *out = _wfopen(oto_path, L"w");
     if (out == NULL) {
+        free(result_w);
         log_tee_printf("Error: can't write oto.ini.\n");
         goto wait_fail;
     }
     log_tee_printf("Saving...\n");
     char *result_mbs = wchar_to_mbs(result_w);
-    fputs(result_mbs ? result_mbs : "", out);
+    fputs(result_mbs, out);
     fclose(out);
     free(result_mbs);
     free(result_w);
-    free(oto_path);
     system("pause");
-    otogen_ctx_free(ctx);
-    free(g_g2p_hiragana);
-    lua_close(L);
-    return 0;
+    rc = 0;
+    goto cleanup;
 
 interp_fail:
     log_tee_printf("Error: failed to initialize interpreter (error code = %d).\n", err);
 bug_fail:
     log_tee_printf("It's likely that you ran into a bug. Please send a bug report to the author <k.hua.kanru [at] ieee.org>\n");
     log_tee_printf("Oto generation terminated.\n");
-    return 1;
+    goto cleanup;
 wait_fail:
     getchar();
-    return 1;
+cleanup:
+    free(src_dir);
+    free(oto_path);
+    if (ctx != NULL)
+        otogen_ctx_free(ctx);
+    free(hiragana);
+    free(romaji);
+    free(english);
+    lua_close(L);
+    return rc;
 }

@@ -1,4 +1,4 @@
-#include "otogen.h"
+#include "otogen_features.h"
 
 #include <math.h>
 
@@ -15,42 +15,31 @@ otogen_ctx *otogen_ctx_create(void)
     ctx->ncep = 12;
     ctx->nmel = 20;
     ctx->nmel_delta = 18;
-    ctx->fs = 44000.0f;
+    ctx->fs = 44100.0f;
     ctx->fmin = 50.0f;
     ctx->fmax = 8000.0f;
     ctx->hop_sec = 0.01f;
     ctx->win_sec = 0.025f;
-    ctx->fft_sec = 0.4f;
+    ctx->pad_sec = 0.4f;
     ctx->silence_thresh = 0.005f;
-    ctx->pad_sec = 0.1f;
+    ctx->refine_sec = 0.1f;
     ctx->silence_floor = 0.5f;
-    ctx->nskip = 10;
+    ctx->consonant_max_frames = 10;
     return ctx;
 }
 
 void otogen_ctx_free(otogen_ctx *ctx)
 {
-    if (ctx == NULL)
-        return;
-    otogen_g2p_free(ctx->g2p);
-    otogen_phdict_free(ctx->phdict);
+    if (ctx->g2p != NULL)
+        otogen_g2p_free(ctx->g2p);
+    if (ctx->phdict != NULL)
+        otogen_phdict_free(ctx->phdict);
     if (ctx->wav_paths != NULL) {
-        for (int i = 0; i < ctx->nfile; i++)
-            free(ctx->wav_paths[i]);
-        free(ctx->wav_paths);
+        otogen_free_strings(ctx->wav_paths, ctx->nfile);
     }
     if (ctx->aliases != NULL) {
-        for (int i = 0; i < ctx->nfile; i++)
-            free(ctx->aliases[i]);
-        free(ctx->aliases);
+        otogen_free_strings(ctx->aliases, ctx->nfile);
     }
-    if (ctx->labels != NULL) {
-        for (int i = 0; i < ctx->nfile; i++)
-            otogen_label_free(ctx->labels[i]);
-        free(ctx->labels);
-    }
-    free(ctx->infer_nt);
-    free(ctx->trim);
     if (ctx->band_e != NULL) {
         for (int i = 0; i < ctx->nfile; i++) {
             int nt = (ctx->observset != NULL && ctx->observset->samples[i] != NULL)
@@ -63,11 +52,31 @@ void otogen_ctx_free(otogen_ctx *ctx)
         }
         free(ctx->band_e);
     }
+    if (ctx->labels != NULL) {
+        for (int i = 0; i < ctx->nfile; i++)
+            otogen_label_free(ctx->labels[i]);
+        free(ctx->labels);
+    }
+    if (ctx->trim != NULL)
+        free(ctx->trim);
+    otogen_bmodel_free(ctx->boundary_model);
+    free(ctx->duration_extra);
     lrh_delete_observset(ctx->observset);
     lrh_delete_segset(ctx->segset);
     lrh_delete_model(ctx->model);
-    otogen_bmodel_free(ctx->boundary_model);
     free(ctx);
+}
+
+int otogen_load_phdict(otogen_ctx *ctx, const char *json)
+{
+    cJSON *root = cJSON_Parse(json);
+    if (root == NULL)
+        return 0;
+    if (ctx->phdict != NULL)
+        otogen_phdict_free(ctx->phdict);
+    ctx->phdict = otogen_phdict_from_json(root);
+    cJSON_Delete(root);
+    return 1;
 }
 
 int otogen_scan_wavs(otogen_ctx *ctx, const wchar_t *dir)
@@ -81,11 +90,10 @@ int otogen_scan_wavs(otogen_ctx *ctx, const wchar_t *dir)
         (size_t)(ctx->nfile + (int)n) * sizeof(wchar_t *));
     for (int i = 0; i < (int)n; i++) {
         ctx->wav_paths[ctx->nfile + i] = wstr_concat(pref, names[i]);
-        free(names[i]);
     }
     ctx->nfile += (int)n;
-    free(names);
     free(pref);
+    otogen_free_strings(names, n);
     return 1;
 }
 
@@ -96,105 +104,17 @@ int otogen_aliases_from_wavs(otogen_ctx *ctx)
         return 0;
     }
     if (ctx->aliases != NULL) {
-        for (int i = 0; i < ctx->nfile; i++)
-            free(ctx->aliases[i]);
-        free(ctx->aliases);
+        otogen_free_strings(ctx->aliases, ctx->nfile);
     }
     ctx->aliases = (wchar_t **)calloc((size_t)ctx->nfile, sizeof(wchar_t *));
     for (int i = 0; i < ctx->nfile; i++) {
         if (ctx->wav_paths[i] == NULL)
             return 0;
         wchar_t *base = path_basename(ctx->wav_paths[i]);
-        size_t n = wcslen(base);
-        ctx->aliases[i] = wstr_ndup(base, n >= 4 ? n - 4 : n);
+        ctx->aliases[i] = wstr_ndup(base, wcslen(base) - 4);
         free(base);
     }
     return 1;
-}
-
-static int pow2_round(FP_TYPE x)
-{
-    return (int)pow(2.0, round(log2((double)x)));
-}
-
-static FP_TYPE **stft_hamming(FP_TYPE *x, int nx, int fs, FP_TYPE hop_sec, FP_TYPE fft_sec, int *nfrm, int *nfft)
-{
-    FP_TYPE hop_f = (FP_TYPE)fs * hop_sec;
-    int fft = pow2_round(fft_sec * (FP_TYPE)fs);
-    int nwin_i = (int)ceil((double)((FP_TYPE)fs * fft_sec));
-
-    *nfrm = (int)round((double)((FP_TYPE)nx / hop_f));
-    *nfft = fft;
-    FP_TYPE **magn = (FP_TYPE **)calloc((size_t)*nfrm, sizeof(FP_TYPE *));
-    for (int i = 0; i < *nfrm; i++)
-        magn[i] = (FP_TYPE *)calloc((size_t)((fft >> 1) + 1), sizeof(FP_TYPE));
-    int *center = (int *)calloc((size_t)*nfrm, sizeof(int));
-    int *nwin = (int *)calloc((size_t)*nfrm, sizeof(int));
-    for (int i = 0; i < *nfrm; i++) {
-        center[i] = (int)round((double)((FP_TYPE)i * hop_f));
-        nwin[i] = nwin_i;
-    }
-    cig_stft_forward(x, nx, center, nwin, *nfrm, fft, "hamming", 1, 2, NULL, NULL, magn, NULL);
-    free(center);
-    free(nwin);
-    return magn;
-}
-
-static void free_spgm(FP_TYPE **S, int nfrm)
-{
-    if (S == NULL)
-        return;
-    for (int i = 0; i < nfrm; i++)
-        free(S[i]);
-    free(S);
-}
-
-static void trim_silence(FP_TYPE *x, int *nx, FP_TYPE fs, FP_TYPE thresh, FP_TYPE *t0, FP_TYPE *t1)
-{
-    int n = *nx;
-    int i0 = 0;
-    int trail = 0;
-    FP_TYPE start = 0.0f;
-    FP_TYPE endt = 0.0f;
-    int i;
-
-    if (n > 0 && x[0] < thresh) {
-        i = 0;
-        while (++i != n) {
-            if (x[i] >= thresh) {
-                i0 = i;
-                start = (FP_TYPE)i;
-                goto found_head;
-            }
-        }
-        i0 = 0;
-        start = 0.0f;
-    }
-found_head:
-    i = n - 1;
-    if (n - 1 >= 0) {
-        do {
-            if (x[i] >= thresh) {
-                trail = n - i;
-                endt = (FP_TYPE)trail;
-                goto found_tail;
-            }
-            --i;
-        } while (i != -1);
-    }
-    trail = 0;
-    endt = 0.0f;
-found_tail:
-    *t0 = start / fs;
-    *t1 = endt / fs;
-    if (n - i0 > 0) {
-        FP_TYPE *dst = x;
-        do {
-            *dst = dst[i0];
-            ++dst;
-        } while (dst != x + (n - i0));
-    }
-    *nx = n - (trail + i0);
 }
 
 int otogen_analyze_audio(otogen_ctx *ctx)
@@ -206,21 +126,17 @@ int otogen_analyze_audio(otogen_ctx *ctx)
     if (ctx->observset != NULL)
         lrh_delete_observset(ctx->observset);
 
-    int nfft_fb = pow2_round(ctx->fft_sec * ctx->fs);
-    filterbank *fbank = cig_create_melfreq_filterbank(nfft_fb / 2 + 1, ctx->fs * 0.5f,
+    int nfft_fb = otogen_fft_size(ctx->win_sec * ctx->fs);
+    filterbank *fbank = cig_create_melfreq_filterbank(nfft_fb / 2, ctx->fs * 0.5f,
         ctx->nmel, ctx->fmin, ctx->fmax, 1.0f);
-    filterbank *fbank_d = cig_create_melfreq_filterbank(nfft_fb / 2 + 1, ctx->fs * 0.5f,
+    filterbank *fbank_d = cig_create_melfreq_filterbank(nfft_fb / 2, ctx->fs * 0.5f,
         ctx->nmel_delta, ctx->fmin, ctx->fmax, 1.0f);
 
     ctx->observset = lrh_create_empty_observset(ctx->nfile);
     ctx->band_e = (FP_TYPE ***)calloc((size_t)ctx->nfile, sizeof(FP_TYPE **));
     ctx->trim = (FP_TYPE *)calloc((size_t)ctx->nfile, 2 * sizeof(FP_TYPE));
 
-    int nstream = ctx->nstream + 1;
-    int ndim = ctx->ncep + 1;
-
     for (int i = 0; i < ctx->nfile; i++) {
-        char *path_mbs;
         FP_TYPE *wav;
         int fs = 0, nbit = 0, nx = 0;
         FP_TYPE *rs;
@@ -230,24 +146,29 @@ int otogen_analyze_audio(otogen_ctx *ctx)
         int npad;
         FP_TYPE peak;
         FP_TYPE **spec;
-        int nfrm = 0, nfft = 0;
-        FP_TYPE **be;
-        FP_TYPE **be18;
-        FP_TYPE **cc;
-        int *ndims;
-        lrh_observ *ob;
-
-        path_mbs = wchar_to_mbs(ctx->wav_paths[i]);
+        int nfrm = 0;
+        char *path_mbs = wchar_to_mbs(ctx->wav_paths[i]);
+#if MORESAMPLER_ARCH == 64
+        FILE *fp = _wfopen(ctx->wav_paths[i], L"rb");
+        if (fp != NULL) {
+            wav = wavread_fp(fp, &fs, &nbit, &nx);
+            fclose(fp);
+        } else {
+            puts("File not found.");
+            wav = NULL;
+        }
+#else
         wav = wavread(path_mbs, &fs, &nbit, &nx);
+#endif
         if (wav == NULL) {
             fprintf(stderr, "Error: can't open wav file '%s'.\n", path_mbs);
             free(path_mbs);
-            lrh_delete_observset(ctx->observset);
             cig_delete_filterbank(fbank);
+            cig_delete_filterbank(fbank_d);
             return 0;
         }
         free(path_mbs);
-        trim_silence(wav, &nx, (FP_TYPE)fs, ctx->silence_thresh,
+        otogen_trim_silence(wav, &nx, (FP_TYPE)fs, ctx->silence_thresh,
             &ctx->trim[2 * i], &ctx->trim[2 * i + 1]);
         printf("\rAnalyzing %d/%d...", i + 1, ctx->nfile);
         fflush(stdout);
@@ -268,54 +189,16 @@ int otogen_analyze_audio(otogen_ctx *ctx)
         }
         for (int t = 0; t < npad; t++) {
             int r = rand();
-            padded[t] += ((FP_TYPE)r * 0.000030518509f - 0.5f) * 2.0f * 0.005f;
+            padded[t] += ((FP_TYPE)r / RAND_MAX - 0.5) * 2.0 * 0.005;
         }
 
-        spec = stft_hamming(padded, npad, (int)ctx->fs, ctx->hop_sec, ctx->fft_sec, &nfrm, &nfft);
-        be = cig_filterbank_spectrogram(fbank, spec, nfrm, nfft, (int)ctx->fs, 1);
-        be18 = cig_filterbank_spectrogram(fbank_d, spec, nfrm, nfft, (int)ctx->fs, 1);
-        cc = (FP_TYPE **)malloc((size_t)nfrm * sizeof(FP_TYPE *));
-        {
-            int ncc = ctx->ncep < ctx->nmel - 1 ? ctx->ncep : ctx->nmel - 1;
-            for (int j = 0; j < nfrm; j++) {
-                FP_TYPE *dct = cig_dct(be[j], ctx->nmel);
-                FP_TYPE dc = dct[0];
-                if (ncc > 0)
-                    memmove(dct, dct + 1, (size_t)ncc * sizeof(FP_TYPE));
-                dct[ncc] = dc;
-                cc[j] = dct;
-            }
-        }
-        ctx->band_e[i] = be18;
-
-        ndims = (int *)malloc((size_t)nstream * sizeof(int));
-        for (int s = 0; s < nstream; s++)
-            ndims[s] = ndim;
-        ob = lrh_create_observ(nstream, nfrm, ndims);
-        free(ndims);
-
-        for (int j = 0; j < nfrm; j++) {
-            for (int k = 0; k < ctx->ncep; k++)
-                lrh_obm(ob, j, k, 0) = cc[j][k];
-            lrh_obm(ob, j, ctx->ncep, 0) = cc[j][ctx->ncep];
-        }
-        for (int s = 1; s < nstream; s++) {
-            for (int j = 0; j < nfrm; j++) {
-                for (int k = 0; k < ndim; k++) {
-                    if (j == 0 || j == nfrm - 1)
-                        lrh_obm(ob, j, k, s) = 0.0f;
-                    else
-                        lrh_obm(ob, j, k, s) =
-                            0.5f * (lrh_obm(ob, j + 1, k, s - 1) - lrh_obm(ob, j - 1, k, s - 1));
-                }
-            }
-        }
-
-        ctx->observset->samples[i] = ob;
-
-        free_spgm(spec, nfrm);
-        free_spgm(be, nfrm);
-        free_spgm(cc, nfrm);
+        spec = otogen_stft(padded, npad, ctx->fs, ctx->hop_sec, ctx->win_sec, &nfrm);
+        ctx->observset->samples[i] = otogen_cepstra(spec, nfrm, ctx->fs,
+            ctx->nstream, ctx->ncep, fbank, ctx->win_sec);
+        ctx->band_e[i] = otogen_band_energy(spec, nfrm, ctx->fs, fbank_d, ctx->win_sec);
+        for (size_t j = 0; j < (size_t)nfrm; j++)
+            free(spec[j]);
+        free(spec);
         free(wav);
         free(rs);
         free(padded);
@@ -402,7 +285,7 @@ void otogen_init_segmentation(otogen_ctx *ctx)
     if (ctx->segset != NULL)
         lrh_delete_segset(ctx->segset);
     ctx->segset = lrh_create_empty_segset(ctx->nfile);
-    ctx->infer_nt = (int *)calloc((size_t)ctx->nfile, sizeof(int));
+    ctx->duration_extra = (int *)calloc((size_t)ctx->nfile, sizeof(int));
     nstream = ctx->nstream + 1;
 
     for (int i = 0; i < ctx->nfile; i++) {
@@ -415,36 +298,37 @@ void otogen_init_segmentation(otogen_ctx *ctx)
         lrh_seg *seg;
 
         for (int p = 0; p < nph; p++) {
-            lab->tbegin[p] = (FP_TYPE)p * duration / (FP_TYPE)nph;
-            lab->tend[p] = (FP_TYPE)(p + 1) * duration / (FP_TYPE)nph;
+            // Rounding the per-phoneme duration first can shift a state by one frame.
+            lab->tbegin[p] = (FP_TYPE)p * duration / lab->nseg;
+            lab->tend[p] = (FP_TYPE)(p + 1) * duration / lab->nseg;
             nnonconsonant += !otogen_is_consonant(ctx->phdict, lab->phoneme[p]);
         }
 
         if (nnonconsonant - 2 <= 0) {
-            ctx->infer_nt[i] = 50;
+            ctx->duration_extra[i] = 50;
         } else {
-            ctx->infer_nt[i] = (int)((duration - (ctx->fft_sec + ctx->fft_sec))
+            ctx->duration_extra[i] = (int)((duration - (ctx->pad_sec + ctx->pad_sec))
                 / ((FP_TYPE)ctx->nstate * ctx->hop_sec
                     * (FP_TYPE)(nnonconsonant - 2)));
         }
         seg = lrh_create_seg(nstream, nseg);
         for (int p = 0; p < nph; p++) {
-            otogen_hnode *hn = otogen_hash_find(ctx->phdict->all, lab->phoneme[p]);
+            int index = otogen_phoneme_index(ctx->phdict, lab->phoneme[p]);
             int base;
 
-            if (hn == NULL) {
+            if (index < 0) {
                 char *m = wchar_to_mbs(lab->phoneme[p]);
                 fprintf(stderr, "Error: unknown phoneme '%s' at %d.\n", m, i);
                 free(m);
                 return;
             }
-            base = hn->index * ctx->nstate;
+            base = index * ctx->nstate;
             for (int st = 0; st < ctx->nstate; st++) {
                 int si = p * ctx->nstate + st;
                 seg->time[si] = (int)floor(
                     (lab->tbegin[p]
-                        + (lab->tend[p] - lab->tbegin[p])
-                            / (FP_TYPE)ctx->nstate * (FP_TYPE)(st + 1))
+                        + ((double)lab->tend[p] - lab->tbegin[p])
+                            / ctx->nstate * (st + 1))
                     / ctx->hop_sec);
                 seg->durstate[si] = base + st;
                 for (int s = 0; s < nstream; s++)
@@ -577,107 +461,6 @@ void otogen_init_model(otogen_ctx *ctx, int skip_stats)
     lrh_delete_model_stat(st);
 }
 
-void otogen_pool_vowel_gmms(otogen_ctx *ctx)
-{
-    lrh_model *model = ctx->model;
-    int nstream = model->nstream;
-    int nstate = ctx->nstate;
-    int ngmm;
-    lrh_gmm_stat **gmm_stats;
-    lrh_duration_stat **dur_stats;
-
-    if (nstream <= 0)
-        return;
-    ngmm = model->streams[0]->ngmm;
-    gmm_stats = (lrh_gmm_stat **)malloc((size_t)nstream * sizeof(lrh_gmm_stat *));
-    dur_stats = (lrh_duration_stat **)malloc((size_t)nstate * sizeof(lrh_duration_stat *));
-    for (int s = 0; s < nstream; s++)
-        gmm_stats[s] = lrh_gmm_stat_from_gmm(model->streams[s]->gmms[0]);
-    for (int i = 0; i < nstate; i++)
-        dur_stats[i] = lrh_duration_stat_from_duration(model->durations[0]);
-
-    if (ngmm > 0) {
-        for (int s = 0; s < nstream; s++) {
-            lrh_stream *stm = model->streams[s];
-            for (int i = 0; i < ngmm; i++) {
-                int ph = i / nstate;
-                int stt = i % nstate;
-                wchar_t *name = ctx->phdict->names[ph];
-                lrh_duration_stat *ds;
-                lrh_gmm_stat *gs;
-                lrh_gmm *gmm;
-                int ndim;
-
-                if (otogen_is_silence(ctx->phdict, name)
-                    || otogen_is_consonant(ctx->phdict, name))
-                    continue;
-                ds = dur_stats[stt];
-                ds->ocpsum += 1.0f;
-                ds->valsum += model->durations[i]->mean;
-                ds->sqrsum += model->durations[i]->var;
-                gs = gmm_stats[s];
-                gs->ocpsum += 1.0f;
-                gs->weightsum[0] += 1.0f;
-                ndim = gs->ndim;
-                if (ndim <= 0)
-                    continue;
-                gmm = stm->gmms[i];
-                for (int k = 0; k < ndim; k++) {
-                    gs->valsum[k] += gmm->mean[k];
-                    gs->sqrsum[k] += gmm->var[k];
-                }
-            }
-        }
-    }
-
-    for (int s = 0; s < nstream; s++) {
-        lrh_gmm_stat *gs = gmm_stats[s];
-        int ndim = gs->ndim;
-        if (ndim <= 0)
-            continue;
-        for (int k = 0; k < ndim; k++) {
-            gs->valsum[k] /= gs->ocpsum;
-            gs->sqrsum[k] /= gs->ocpsum;
-        }
-    }
-    for (int i = 0; i < nstate; i++) {
-        lrh_duration_stat *ds = dur_stats[i];
-        ds->valsum /= ds->ocpsum;
-        ds->sqrsum = 1.0f;
-    }
-
-    if (ngmm > 0) {
-        for (int s = 0; s < nstream; s++) {
-            lrh_stream *stm = model->streams[s];
-            lrh_gmm_stat *gs = gmm_stats[s];
-            int ndim = gs->ndim;
-            for (int i = 0; i < ngmm; i++) {
-                int ph = i / nstate;
-                wchar_t *name = ctx->phdict->names[ph];
-                lrh_gmm *gmm;
-
-                if (otogen_is_silence(ctx->phdict, name)
-                    || otogen_is_consonant(ctx->phdict, name))
-                    continue;
-                if (ndim <= 0)
-                    continue;
-                gmm = stm->gmms[i];
-                for (int k = 0; k < ndim; k++) {
-                    gmm->mean[k] = gs->valsum[k];
-                    gmm->var[k] = gs->sqrsum[k];
-                }
-            }
-        }
-    }
-
-    for (int s = 0; s < nstream; s++)
-        lrh_delete_gmm_stat(gmm_stats[s]);
-    for (int i = 0; i < nstate; i++)
-        lrh_delete_duration_stat(dur_stats[i]);
-    free(gmm_stats);
-    free(dur_stats);
-}
-
 void otogen_train(otogen_ctx *ctx, int niter, int hsmm)
 {
     FP_TYPE prev = 0.0f;
@@ -694,7 +477,7 @@ void otogen_train(otogen_ctx *ctx, int niter, int hsmm)
         fwrite("Error: model not initialized yet.\n", 1, 0x22, stderr);
         return;
     }
-    if (ctx->infer_nt == NULL) {
+    if (ctx->duration_extra == NULL) {
         fwrite("Error: list of inference settings not initialized yet.\n", 1, 0x37, stderr);
         return;
     }
@@ -714,7 +497,7 @@ void otogen_train(otogen_ctx *ctx, int niter, int hsmm)
 
             if (seg->nseg > 0)
                 seg->time[seg->nseg - 1] = ob->nt;
-            lrh_inference_stprune = (FP_TYPE)ctx->infer_nt[i];
+            lrh_inference_duration_extra = ctx->duration_extra[i];
             if (hsmm)
                 ll = lrh_estimate(st, ctx->model, ob, seg);
             else
@@ -736,7 +519,7 @@ void otogen_train(otogen_ctx *ctx, int niter, int hsmm)
     }
 }
 
-void otogen_edit_silence_floor(otogen_ctx *ctx)
+void otogen_limit_consonant_durations(otogen_ctx *ctx)
 {
 
     if (ctx->model == NULL) {
@@ -748,12 +531,12 @@ void otogen_edit_silence_floor(otogen_ctx *ctx)
         return;
     }
     for (int i = 0; i < ctx->phdict->all->count; i++) {
+        int base = i * ctx->nstate;
         wchar_t *name = ctx->phdict->names[i];
         if (!otogen_is_silence(ctx->phdict, name)
-            && otogen_is_consonant(ctx->phdict, name)
-            && ctx->nstate > 0) {
+            && otogen_is_consonant(ctx->phdict, name)) {
             for (int st = 0; st < ctx->nstate; st++)
-                ctx->model->durations[i * ctx->nstate + st]->floor = ctx->nskip;
+                ctx->model->durations[base + st]->ceil = ctx->consonant_max_frames;
         }
     }
 }
@@ -777,7 +560,7 @@ void otogen_align(otogen_ctx *ctx, int geometric)
         fwrite("Error: phoneme dictionary not initialized yet.\n", 1, 0x2F, stderr);
         return;
     }
-    if (ctx->infer_nt == NULL) {
+    if (ctx->duration_extra == NULL) {
         fwrite("Error: list of inference settings not initialized yet.\n", 1, 0x37, stderr);
         return;
     }
@@ -788,7 +571,7 @@ void otogen_align(otogen_ctx *ctx, int geometric)
         FP_TYPE *outp;
         int *path;
 
-        lrh_inference_stprune = (FP_TYPE)ctx->infer_nt[i];
+        lrh_inference_duration_extra = ctx->duration_extra[i];
         if (geometric) {
             outp = lrh_sample_outputprob_lg_full(ctx->model, ob, seg);
             path = lrh_viterbi_geometric(ctx->model, seg, outp, ob->nt, NULL);
@@ -825,62 +608,103 @@ void otogen_align(otogen_ctx *ctx, int geometric)
 
 #include "otogen_boundary_model.inc"
 
-otogen_bmodel *otogen_bmodel_from_table(void)
+void otogen_load_boundary_model(otogen_ctx *ctx)
 {
-    const float *a1 = otogen_boundary_model_W;
-    int nclass = 5;
-    int ndim = 271;
-    otogen_bmodel *m;
-    int off;
+    ctx->boundary_model = otogen_bmodel_from_table(otogen_boundary_model);
+}
 
-    m = (otogen_bmodel *)malloc(sizeof(otogen_bmodel));
-    m->nclass = nclass;
-    m->ndim = ndim;
+otogen_bmodel_cell *otogen_cell_create(int ndim)
+{
+    otogen_bmodel_cell *cell = (otogen_bmodel_cell *)malloc(sizeof(otogen_bmodel_cell));
+    cell->mean = (float *)calloc(sizeof(float) * ndim, 1);
+    cell->ndim = ndim;
+    cell->weight = 1e10f;
+    return cell;
+}
+
+void otogen_cell_free(otogen_bmodel_cell *cell)
+{
+    if (cell != NULL) {
+        free(cell->mean);
+        free(cell);
+    }
+}
+
+__attribute__((noinline))
+otogen_bmodel *otogen_bmodel_create(int nclass, int ndim)
+{
+    otogen_bmodel *m = (otogen_bmodel *)malloc(sizeof(otogen_bmodel));
     m->cell = (otogen_bmodel_cell ***)malloc((size_t)nclass * sizeof(otogen_bmodel_cell **));
     for (int i = 0; i < nclass; i++) {
         m->cell[i] = (otogen_bmodel_cell **)malloc((size_t)nclass * sizeof(otogen_bmodel_cell *));
-        for (int j = 0; j < nclass; j++) {
-            otogen_bmodel_cell *c = (otogen_bmodel_cell *)malloc(sizeof(otogen_bmodel_cell));
-            c->mean = (float *)calloc((size_t)ndim, sizeof(float));
-            c->ndim = ndim;
-            c->weight = 1e10f;
-            m->cell[i][j] = c;
-        }
-    }
-    off = 0;
-    for (int i = 0; i < nclass; i++) {
         for (int j = 0; j < nclass; j++)
-            m->cell[i][j]->weight = a1[off++];
+            m->cell[i][j] = otogen_cell_create(ndim);
     }
-    {
-        int mi = 0;
-        for (int i = 0; i < nclass; i++) {
-            for (int j = 0; j < nclass; j++) {
-                if (m->cell[i][j]->weight >= 1.0f)
-                    continue;
-                for (int k = 0; k < ndim; k++)
-                    m->cell[i][j]->mean[k] = otogen_boundary_model_mean[mi][k];
-                mi++;
-            }
-        }
-    }
+    m->nclass = nclass;
+    m->ndim = ndim;
     return m;
 }
 
 void otogen_bmodel_free(otogen_bmodel *m)
 {
-
     if (m == NULL)
         return;
-    for (int i = 0; i < m->nclass; i++) {
-        for (int j = 0; j < m->nclass; j++) {
-            free(m->cell[i][j]->mean);
-            free(m->cell[i][j]);
-        }
-        free(m->cell[i]);
-    }
-    free(m->cell);
+    for (int i = 0; i < m->nclass; i++)
+        for (int j = 0; j < m->nclass; j++)
+            otogen_cell_free(m->cell[i][j]);
+    size_t count = m->nclass;
+    otogen_bmodel_cell ***rows = m->cell;
+    for (size_t i = 0; i < count; i++)
+        free(rows[i]);
+    free(rows);
     free(m);
+}
+
+float *otogen_bmodel_to_table(otogen_bmodel *m, int *length)
+{
+    int cells = m->nclass * m->nclass;
+    *length = 2 + cells + cells * m->ndim;
+    float *table = (float *)calloc(*length, sizeof(float));
+    int nclass = m->nclass;
+    int ndim = m->ndim;
+    table[0] = (float)nclass;
+    table[1] = (float)ndim;
+    int off = 2;
+    for (int i = 0; i < nclass; i++)
+        for (int j = 0; j < nclass; j++)
+            table[off++] = m->cell[i][j]->weight;
+    for (int i = 0; i < nclass; i++) {
+        for (int j = 0; j < nclass; j++) {
+            otogen_bmodel_cell *cell = m->cell[i][j];
+            if (cell->weight < 1.0f) {
+                for (int k = 0; k < ndim; k++)
+                    table[off++] = cell->mean[k];
+            }
+        }
+    }
+    *length = off;
+    return table;
+}
+
+otogen_bmodel *otogen_bmodel_from_table(const float *table)
+{
+    int nclass = (int)table[0];
+    int ndim = (int)table[1];
+    otogen_bmodel *m = otogen_bmodel_create(nclass, ndim);
+    int off = 2;
+    for (int i = 0; i < nclass; i++)
+        for (int j = 0; j < nclass; j++)
+            m->cell[i][j]->weight = table[off++];
+    for (int i = 0; i < nclass; i++) {
+        for (int j = 0; j < nclass; j++) {
+            otogen_bmodel_cell *cell = m->cell[i][j];
+            if (cell->weight < 1.0f) {
+                for (int k = 0; k < ndim; k++)
+                    cell->mean[k] = table[off++];
+            }
+        }
+    }
+    return m;
 }
 
 static int otogen_phoneme_class(otogen_phdict *d, const wchar_t *ph)
@@ -898,75 +722,60 @@ static int otogen_phoneme_class(otogen_phdict *d, const wchar_t *ph)
     return -1;
 }
 
-static int otogen_fill_bfeat(FP_TYPE **band, int t, int nt, int nband, FP_TYPE *feat)
+__attribute__((noinline))
+static int otogen_fill_bfeat(otogen_feature *frame, int t, int nt, FP_TYPE **band, int nband)
 {
-    FP_TYPE cep[8][10];
-
-    if (t <= 3 || t + 9 >= nt)
+    if (t <= 3 || t + 5 >= nt || frame->nmeta != 5 || frame->ndim != 270)
         return 0;
+    FP_TYPE *feat = frame->data;
+    frame->meta[0] = 0;
+    frame->meta[1] = 0;
+    frame->meta[2] = 0;
+    frame->meta[3] = 8;
+    frame->meta[4] = 10;
     for (int i = 0; i < 4; i++) {
         FP_TYPE *left = cig_dct(band[t - 4 + i], nband);
         FP_TYPE *right = cig_dct(band[t + 1 + i], nband);
         for (int k = 0; k < 10; k++) {
             feat[i * 10 + k] = left[k];
             feat[40 + i * 10 + k] = right[k];
-            cep[i][k] = left[k];
-            cep[4 + i][k] = right[k];
         }
         free(left);
         free(right);
     }
     for (int i = 1; i < 8; i++) {
         for (int k = 0; k < 10; k++)
-            feat[80 + (i - 1) * 10 + k] = (FP_TYPE)fabs((double)(cep[i][k] - cep[i - 1][k]));
+            feat[80 + (i - 1) * 10 + k] = (FP_TYPE)fabs((double)(feat[i * 10 + k] - feat[(i - 1) * 10 + k]));
     }
     for (int i = 0; i < 6; i++) {
         for (int k = 0; k < 10; k++) {
-            FP_TYPE a = cep[i][k] + cep[i + 2][k] - 2.0f * cep[i + 1][k];
+            FP_TYPE a = feat[i * 10 + k] + feat[(i + 2) * 10 + k] - 2.0f * feat[(i + 1) * 10 + k];
             feat[150 + i * 10 + k] = a * a;
         }
     }
     for (int i = 0; i < 6; i++) {
         for (int k = 0; k < 10; k++) {
-            FP_TYPE a = cep[i + 2][k] - cep[i][k];
+            FP_TYPE a = feat[(i + 2) * 10 + k] - feat[i * 10 + k];
             feat[210 + i * 10 + k] = a * a;
         }
     }
     return 1;
 }
 
-static FP_TYPE otogen_lda_sigmoid(otogen_bmodel *bm, int pair, const FP_TYPE *feat)
+FP_TYPE otogen_lda_sigmoid(otogen_bmodel_cell *cell, const FP_TYPE *feat)
 {
-    int c0 = pair / 5;
-    int c1 = pair % 5;
-    otogen_bmodel_cell *cell;
-    const float *mean;
-    FP_TYPE s;
-    FP_TYPE p;
-
-    if (bm == NULL)
-        return 0.0000099999997f;
-    cell = bm->cell[c0][c1];
-    if (cell->weight >= 0.5f)
-        return 0.0000099999997f;
-    mean = cell->mean;
-    s = mean[0];
-    for (int k = 0; k < 270; k++)
-        s += mean[k + 1] * feat[k];
+    FP_TYPE s = cell->mean[0];
+    for (int k = 0; k < cell->ndim - 1; k++)
+        s += cell->mean[k + 1] * feat[k];
     if (s < -20.0f)
         s = -20.0f;
     if (s > 20.0f)
         s = 20.0f;
-    p = 1.0f / (exp_2((FP_TYPE)(-s)) + 1.0f);
-    if (p <= 0.5f)
-        p = 0.0000099999997f;
-    return p;
+    return 1.0f / (exp_2(-s) + 1.0f);
 }
 
 void otogen_refine_alignment(otogen_ctx *ctx, int mode)
 {
-    int nband;
-
     if (ctx->observset == NULL) {
         fwrite("Error: audio data not initialized yet.\n", 1, 0x27, stderr);
         return;
@@ -984,43 +793,42 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
         return;
     }
 
-    nband = ctx->nmel_delta;
     for (int fi = 0; fi < ctx->nfile; fi++) {
         otogen_label *lab = ctx->labels[fi];
         lrh_observ *ob;
         FP_TYPE **band;
         int nt;
         FP_TYPE hop;
-        FP_TYPE inv_hop;
+        double inv_hop;
         int win_big;
         int win_small;
-        FP_TYPE **feat_at;
+        otogen_feature **feat_at;
         FP_TYPE **prob_at;
 
-        if (lab == NULL || ctx->band_e == NULL || ctx->band_e[fi] == NULL)
-            continue;
         ob = ctx->observset->samples[fi];
-        if (ob == NULL)
-            continue;
         nt = ob->nt;
         band = ctx->band_e[fi];
         hop = ctx->hop_sec;
-        inv_hop = 1.0f / hop;
-        feat_at = (FP_TYPE **)calloc((size_t)nt, sizeof(FP_TYPE *));
+        // Keep the reciprocal precise until the boundary frame is truncated.
+        inv_hop = 1.0 / hop;
+        feat_at = (otogen_feature **)calloc((size_t)nt, sizeof(otogen_feature *));
         prob_at = (FP_TYPE **)calloc((size_t)nt, sizeof(FP_TYPE *));
+        for (size_t t = 0; t < (size_t)nt; t++)
+            prob_at[t] = (FP_TYPE *)calloc(25, sizeof(FP_TYPE));
         for (int t = 0; t < nt; t++) {
             if (t <= 3 || t + 9 >= nt)
                 continue;
-            feat_at[t] = (FP_TYPE *)calloc(270, sizeof(FP_TYPE));
-            if (!otogen_fill_bfeat(band, t, nt, nband, feat_at[t])) {
-                free(feat_at[t]);
-                feat_at[t] = NULL;
-                continue;
-            }
-            if (mode == 1) {
-                prob_at[t] = (FP_TYPE *)calloc(25, sizeof(FP_TYPE));
-                for (int pair = 0; pair < 25; pair++)
-                    prob_at[t][pair] = otogen_lda_sigmoid(ctx->boundary_model, pair, feat_at[t]);
+            otogen_feature *frame = otogen_feature_create(5, 270);
+            otogen_fill_bfeat(frame, t, nt, band, ctx->nmel_delta);
+            feat_at[t] = frame;
+            if (mode == 1 && frame != NULL) {
+                for (int i = 0; i < 5; i++) {
+                    for (int j = 0; j < 5; j++) {
+                        otogen_bmodel_cell *cell = ctx->boundary_model->cell[i][j];
+                        FP_TYPE p = cell->weight >= 0.5f ? 0 : otogen_lda_sigmoid(cell, frame->data);
+                        prob_at[t][i * 5 + j] = p <= 0.5f ? 0.00001f : p;
+                    }
+                }
             }
         }
 
@@ -1035,7 +843,7 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
             bm = lrh_create_empty_model(0, nph + 1);
             for (int p = 0; p < nph; p++) {
                 lrh_duration *d = lrh_create_duration();
-                d->mean = (lab->tend[p] - lab->tbegin[p]) * inv_hop;
+                d->mean = (lab->tend[p] - lab->tbegin[p]) / hop;
                 d->var = 500.0f;
                 d->floor = 3;
                 bm->durations[p + 1] = d;
@@ -1043,7 +851,7 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
             bm->durations[0] = lrh_create_duration();
             bm->durations[0]->mean = 0.0f;
             bm->durations[0]->var = 2.0f;
-            bm->durations[0]->floor = 8;
+            bm->durations[0]->ceil = 8;
 
             bseg = lrh_create_seg(0, nseg);
             for (int p = 0; p < nph; p++) {
@@ -1063,8 +871,8 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
                         outp[t * nseg + 2 * j] = floor_ll;
                 }
             }
-            win_big = (int)(ctx->pad_sec * inv_hop);
-            win_small = (int)(0.05f * inv_hop);
+            win_big = (int)(ctx->refine_sec / hop);
+            win_small = (int)(0.05 / hop);
             for (int p = 0; p < nph - 1; p++) {
                 int c0 = otogen_phoneme_class(ctx->phdict, lab->phoneme[p]);
                 int c1 = otogen_phoneme_class(ctx->phdict, lab->phoneme[p + 1]);
@@ -1088,8 +896,7 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
                     hi = nt;
                 if (pair >= 0) {
                     for (int t = lo; t < hi; t++) {
-                        if (prob_at[t] != NULL)
-                            outp[t * nseg + 2 * p + 1] = prob_at[t][pair];
+                        outp[t * nseg + 2 * p + 1] = prob_at[t][pair];
                     }
                 }
             }
@@ -1105,11 +912,9 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
             lrh_delete_seg(bseg);
             lrh_delete_model(bm);
             free(outp);
-            for (int i = 0; i < nt; i++)
-                free(prob_at[i]);
         } else if (lab->nseg > 2) {
-            win_big = (int)(0.2f * inv_hop);
-            win_small = (int)(0.05f * inv_hop);
+            win_big = (int)(0.2 / hop);
+            win_small = (int)(0.05 / hop);
             for (int p = 1; p < lab->nseg - 1; p++) {
                 int c0 = otogen_phoneme_class(ctx->phdict, lab->phoneme[p - 1]);
                 int c1 = otogen_phoneme_class(ctx->phdict, lab->phoneme[p]);
@@ -1123,7 +928,6 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
 
                 if (c0 < 0 || c1 < 0)
                     continue;
-                int pair = c0 * 5 + c1;
                 if (ctx->boundary_model->cell[c0][c1]->weight > 0.5f)
                     continue;
                 if ((c0 | c1) == 0
@@ -1149,7 +953,7 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
                     FP_TYPE s;
                     if (feat_at[t] == NULL)
                         continue;
-                    s = otogen_lda_sigmoid(ctx->boundary_model, pair, feat_at[t]);
+                    s = otogen_lda_sigmoid(ctx->boundary_model->cell[c0][c1], feat_at[t]->data);
                     if (s > best) {
                         best = s;
                         best_t = t;
@@ -1163,8 +967,10 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
         }
 
         for (int t = 0; t < nt; t++)
-            free(feat_at[t]);
+            otogen_feature_free(feat_at[t]);
         free(feat_at);
+        for (int t = 0; t < nt; t++)
+            free(prob_at[t]);
         free(prob_at);
     }
 }
@@ -1172,18 +978,16 @@ void otogen_refine_alignment(otogen_ctx *ctx, int mode)
 void otogen_fill_label_times(otogen_ctx *ctx)
 {
 
-    if (ctx->nfile <= 0)
-        return;
+    FP_TYPE pad = ctx->pad_sec;
     for (int i = 0; i < ctx->nfile; i++) {
         otogen_label *lab = ctx->labels[i];
-        FP_TYPE pad = ctx->pad_sec;
         FP_TYPE t0 = ctx->trim[2 * i];
         FP_TYPE t1 = ctx->trim[2 * i + 1];
         FP_TYPE dur;
 
         dur = (FP_TYPE)ctx->observset->samples[i]->nt * ctx->hop_sec - (pad + pad);
         for (int k = 0; k < lab->nseg; k++) {
-            FP_TYPE a = lab->tbegin[k] + t0 - pad;
+            FP_TYPE a = lab->tbegin[k] + (t0 - pad);
             FP_TYPE b = lab->tend[k] - pad;
             if (a < 0.0f)
                 a = 0.0f;
